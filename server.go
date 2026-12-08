@@ -1111,13 +1111,16 @@ func (s *Server) publishToClient(cl *Client, sub packets.Subscription, pk packet
 		}
 	}
 
-	// A delivery that cannot enter the client's inflight store is dropped. Both
-	// cases are reported through OnPublishDropped, like a full write queue, and
-	// logged at Debug: they recur for every message to a slow subscriber, so a
-	// Warn per drop would let one stalled client flood the log.
+	// A delivery that cannot enter the client's inflight store is dropped on purpose,
+	// newest first: the messages already stored are kept, and the publisher is not
+	// slowed down or failed, so one slow subscriber can't hold up the others. Both
+	// cases are counted in InflightQuotaDropped, reported through OnPublishDropped
+	// like a full write queue, and logged at Debug: they recur for every message to a
+	// slow subscriber, so a Warn per drop would let one stalled client flood the log.
 	if out.FixedHeader.Qos > 0 {
 		if cl.State.Inflight.Len() >= int(s.Options.Capabilities.MaximumInflight) {
 			atomic.AddInt64(&s.Info.InflightDropped, 1)
+			atomic.AddInt64(&s.Info.InflightQuotaDropped, 1)
 			cl.ops.hooks.OnPublishDropped(cl, pk)
 			s.Log.Debug("client store quota reached", "client", cl.ID, "listener", cl.Net.Listener)
 			return out, packets.ErrQuotaExceeded
@@ -1127,6 +1130,7 @@ func (s *Server) publishToClient(cl *Client, sub packets.Subscription, pk packet
 		if err != nil {
 			s.hooks.OnPacketIDExhausted(cl, pk)
 			atomic.AddInt64(&s.Info.InflightDropped, 1)
+			atomic.AddInt64(&s.Info.InflightQuotaDropped, 1)
 			cl.ops.hooks.OnPublishDropped(cl, pk)
 			s.Log.Debug("packet ids exhausted", "error", err, "client", cl.ID, "listener", cl.Net.Listener)
 			return out, packets.ErrQuotaExceeded
@@ -1555,27 +1559,28 @@ func (s *Server) publishSysTopics() {
 
 	info := s.Info.Clone()
 	topics := map[string]string{
-		SysPrefix + "/broker/version":                   s.Info.Version,
-		SysPrefix + "/broker/time":                      Int64toa(info.Time),
-		SysPrefix + "/broker/uptime":                    Int64toa(info.Uptime),
-		SysPrefix + "/broker/started":                   Int64toa(info.Started),
-		SysPrefix + "/broker/load/bytes/received":       Int64toa(info.BytesReceived),
-		SysPrefix + "/broker/load/bytes/sent":           Int64toa(info.BytesSent),
-		SysPrefix + "/broker/clients/connected":         Int64toa(info.ClientsConnected),
-		SysPrefix + "/broker/clients/disconnected":      Int64toa(info.ClientsDisconnected),
-		SysPrefix + "/broker/clients/maximum":           Int64toa(info.ClientsMaximum),
-		SysPrefix + "/broker/clients/total":             Int64toa(info.ClientsTotal),
-		SysPrefix + "/broker/packets/received":          Int64toa(info.PacketsReceived),
-		SysPrefix + "/broker/packets/sent":              Int64toa(info.PacketsSent),
-		SysPrefix + "/broker/messages/received":         Int64toa(info.MessagesReceived),
-		SysPrefix + "/broker/messages/sent":             Int64toa(info.MessagesSent),
-		SysPrefix + "/broker/messages/dropped":          Int64toa(info.MessagesDropped),
-		SysPrefix + "/broker/messages/inflight":         Int64toa(info.Inflight),
-		SysPrefix + "/broker/messages/inflight/dropped": Int64toa(info.InflightDropped),
-		SysPrefix + "/broker/retained":                  Int64toa(info.Retained),
-		SysPrefix + "/broker/subscriptions":             Int64toa(info.Subscriptions),
-		SysPrefix + "/broker/system/memory":             Int64toa(info.MemoryAlloc),
-		SysPrefix + "/broker/system/threads":            Int64toa(info.Threads),
+		SysPrefix + "/broker/version":                         s.Info.Version,
+		SysPrefix + "/broker/time":                            Int64toa(info.Time),
+		SysPrefix + "/broker/uptime":                          Int64toa(info.Uptime),
+		SysPrefix + "/broker/started":                         Int64toa(info.Started),
+		SysPrefix + "/broker/load/bytes/received":             Int64toa(info.BytesReceived),
+		SysPrefix + "/broker/load/bytes/sent":                 Int64toa(info.BytesSent),
+		SysPrefix + "/broker/clients/connected":               Int64toa(info.ClientsConnected),
+		SysPrefix + "/broker/clients/disconnected":            Int64toa(info.ClientsDisconnected),
+		SysPrefix + "/broker/clients/maximum":                 Int64toa(info.ClientsMaximum),
+		SysPrefix + "/broker/clients/total":                   Int64toa(info.ClientsTotal),
+		SysPrefix + "/broker/packets/received":                Int64toa(info.PacketsReceived),
+		SysPrefix + "/broker/packets/sent":                    Int64toa(info.PacketsSent),
+		SysPrefix + "/broker/messages/received":               Int64toa(info.MessagesReceived),
+		SysPrefix + "/broker/messages/sent":                   Int64toa(info.MessagesSent),
+		SysPrefix + "/broker/messages/dropped":                Int64toa(info.MessagesDropped),
+		SysPrefix + "/broker/messages/inflight":               Int64toa(info.Inflight),
+		SysPrefix + "/broker/messages/inflight/dropped":       Int64toa(info.InflightDropped),
+		SysPrefix + "/broker/messages/inflight/dropped/quota": Int64toa(info.InflightQuotaDropped),
+		SysPrefix + "/broker/retained":                        Int64toa(info.Retained),
+		SysPrefix + "/broker/subscriptions":                   Int64toa(info.Subscriptions),
+		SysPrefix + "/broker/system/memory":                   Int64toa(info.MemoryAlloc),
+		SysPrefix + "/broker/system/threads":                  Int64toa(info.Threads),
 	}
 
 	for topic, payload := range topics {
@@ -1711,6 +1716,7 @@ func (s *Server) loadServerInfo(v system.Info) {
 		atomic.StoreInt64(&s.Info.PacketsReceived, v.PacketsReceived)
 		atomic.StoreInt64(&s.Info.PacketsSent, v.PacketsSent)
 		atomic.StoreInt64(&s.Info.InflightDropped, v.InflightDropped)
+		atomic.StoreInt64(&s.Info.InflightQuotaDropped, v.InflightQuotaDropped)
 	}
 	atomic.StoreInt64(&s.Info.Retained, v.Retained)
 	atomic.StoreInt64(&s.Info.Inflight, v.Inflight)

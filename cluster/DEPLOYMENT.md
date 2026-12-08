@@ -101,7 +101,8 @@ labels. `/stats` exposes the corresponding fields for benchmark snapshots.
 
 | Prometheus metric | `/stats` field | Meaning |
 | --- | --- | --- |
-| `mochi_cluster_subscriber_inflight_dropped_total` | `SubscriberInflightDropped` | Existing `InflightDropped` counter: subscriber quota/packet-ID failures and expired messages discarded during session restoration |
+| `mochi_cluster_subscriber_quota_dropped_total` | `SubscriberQuotaDropped` | QoS 1 and 2 deliveries dropped on purpose because a subscriber's inflight store was full (`MaximumInflight`) or its packet IDs were exhausted. The newest message is dropped, and the publisher is neither slowed nor failed |
+| `mochi_cluster_subscriber_inflight_dropped_total` | `SubscriberInflightDropped` | Existing `InflightDropped` counter: the quota drops above plus expired messages discarded during session restoration |
 | `mochi_cluster_subscriber_messages_dropped_total` | `SubscriberMessagesDropped` | Subscriber outbound queue drops, separate from cluster forwarding drops |
 | `mochi_cluster_subscriber_inflight_messages` | `SubscriberInflight` | Current stored inflight messages across all clients on this node |
 | `mochi_cluster_subscriber_inflight_limit` | `SubscriberInflightLimit` | Configured inflight storage limit **per client**; it is not a node-wide capacity |
@@ -112,7 +113,7 @@ labels. `/stats` exposes the corresponding fields for benchmark snapshots.
 The broker also publishes the inflight-drop count at the retained
 `$SYS/broker/messages/inflight/dropped` topic on its normal system-topic interval.
 This count includes session-restore expirations, so it is not exclusively a quota-loss
-counter. The benchmark runner in `benchmark-results/2026-10-26-saturation/run.py`
+counter; the quota drops alone are published at `$SYS/broker/messages/inflight/dropped/quota`. The benchmark runner in `benchmark-results/2026-10-26-saturation/run.py`
 records these new counter deltas; missing fields from older brokers are recorded as
 `null`, not zero.
 

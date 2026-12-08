@@ -76,6 +76,7 @@ type Stats struct {
 
 	SubscriberMessagesDropped int64  // outbound queue drops for subscribers
 	SubscriberInflightDropped int64  // quota/packet-ID failures and expired messages discarded on session restore
+	SubscriberQuotaDropped    int64  // qos 1 and 2 deliveries dropped on purpose because a subscriber had no room for them
 	SubscriberInflight        int64  // messages stored inflight across all subscribers
 	SubscriberInflightLimit   uint16 // maximum inflight messages stored per client
 	RegistryRPCCalls          int64  // remote registry RPC attempts
@@ -127,6 +128,7 @@ func (c *Cluster) Stats() Stats {
 		RetainedIgnored:           m.retainedIgnored.Load(),
 		SubscriberMessagesDropped: atomic.LoadInt64(&c.server.Info.MessagesDropped),
 		SubscriberInflightDropped: atomic.LoadInt64(&c.server.Info.InflightDropped),
+		SubscriberQuotaDropped:    atomic.LoadInt64(&c.server.Info.InflightQuotaDropped),
 		SubscriberInflight:        atomic.LoadInt64(&c.server.Info.Inflight),
 		SubscriberInflightLimit:   c.server.Options.Capabilities.MaximumInflight,
 		RegistryRPCCalls:          m.registryRPCCalls.Load(),
@@ -215,6 +217,7 @@ func (c *Cluster) WritePrometheus(w io.Writer) error {
 	counter("retained_ignored_total", "Retained message changes from peers ignored as older.", s.RetainedIgnored)
 	counter("subscriber_messages_dropped_total", "Subscriber deliveries dropped because an outbound queue was full.", s.SubscriberMessagesDropped)
 	counter("subscriber_inflight_dropped_total", "Inflight deliveries dropped due to quota or packet ID exhaustion, or expired messages discarded during session restore.", s.SubscriberInflightDropped)
+	counter("subscriber_quota_dropped_total", "Qos 1 and 2 deliveries dropped on purpose because a subscriber's inflight store was full or its packet IDs were exhausted.", s.SubscriberQuotaDropped)
 	counter("registry_rpc_calls_total", "Remote registry RPC attempts, including readiness checks.", s.RegistryRPCCalls)
 	counter("registry_rpc_failures_total", "Remote registry RPC attempts returning transport, protocol, or remote errors.", s.RegistryRPCFailures)
 	counter("registry_rpc_timeouts_total", "Remote registry RPC attempts which timed out.", s.RegistryRPCTimeouts)

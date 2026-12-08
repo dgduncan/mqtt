@@ -2347,6 +2347,7 @@ func TestPublishToClientExceedMaximumInflight(t *testing.T) {
 	require.Error(t, err)
 	require.ErrorIs(t, err, packets.ErrQuotaExceeded)
 	require.Equal(t, int64(1), atomic.LoadInt64(&s.Info.InflightDropped))
+	require.Equal(t, int64(1), atomic.LoadInt64(&s.Info.InflightQuotaDropped))
 	require.Equal(t, int32(1), dropped.n.Load(), "OnPublishDropped not called")
 }
 
@@ -2381,6 +2382,7 @@ func TestPublishToClientExhaustedPacketID(t *testing.T) {
 	require.Error(t, err)
 	require.ErrorIs(t, err, packets.ErrQuotaExceeded)
 	require.Equal(t, int64(1), atomic.LoadInt64(&s.Info.InflightDropped))
+	require.Equal(t, int64(1), atomic.LoadInt64(&s.Info.InflightQuotaDropped))
 	require.Equal(t, int32(1), dropped.n.Load(), "OnPublishDropped not called")
 }
 
@@ -3803,21 +3805,29 @@ func TestServerClearExpiredClients(t *testing.T) {
 func TestInflightDropsPublishedToSystemTopic(t *testing.T) {
 	s := newServer()
 	atomic.StoreInt64(&s.Info.InflightDropped, 7)
+	atomic.StoreInt64(&s.Info.InflightQuotaDropped, 5)
 	s.publishSysTopics()
 	pk, ok := s.Topics.Retained.Get(SysPrefix + "/broker/messages/inflight/dropped")
 	require.True(t, ok)
 	require.Equal(t, "7", string(pk.Payload))
+	pk, ok = s.Topics.Retained.Get(SysPrefix + "/broker/messages/inflight/dropped/quota")
+	require.True(t, ok)
+	require.Equal(t, "5", string(pk.Payload))
 }
 
 func TestLoadServerInfoRestoreOnRestart(t *testing.T) {
 	s := New(nil)
 	s.Options.Capabilities.Compatibilities.RestoreSysInfoOnRestart = true
 	info := system.Info{
-		BytesReceived: 60,
+		BytesReceived:        60,
+		InflightDropped:      9,
+		InflightQuotaDropped: 8,
 	}
 
 	s.loadServerInfo(info)
 	require.Equal(t, int64(60), s.Info.BytesReceived)
+	require.Equal(t, int64(9), s.Info.InflightDropped)
+	require.Equal(t, int64(8), s.Info.InflightQuotaDropped)
 }
 
 func TestItoa(t *testing.T) {
@@ -4729,4 +4739,5 @@ func TestServerRestoreSessionMessageExpiry(t *testing.T) {
 	require.True(t, ok)
 	require.Zero(t, pk.Expiry)
 	require.EqualValues(t, 1, atomic.LoadInt64(&s.Info.InflightDropped))
+	require.Zero(t, atomic.LoadInt64(&s.Info.InflightQuotaDropped), "an expired message is not a quota drop")
 }

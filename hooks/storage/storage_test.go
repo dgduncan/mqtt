@@ -95,24 +95,25 @@ var (
 		T:  "info",
 		ID: "id",
 		Info: system.Info{
-			Version:          "2.0.0",
-			Started:          1,
-			Uptime:           2,
-			BytesReceived:    3,
-			BytesSent:        4,
-			ClientsConnected: 5,
-			ClientsMaximum:   7,
-			MessagesReceived: 10,
-			MessagesSent:     11,
-			MessagesDropped:  20,
-			PacketsReceived:  12,
-			PacketsSent:      13,
-			Retained:         15,
-			Inflight:         16,
-			InflightDropped:  17,
+			Version:              "2.0.0",
+			Started:              1,
+			Uptime:               2,
+			BytesReceived:        3,
+			BytesSent:            4,
+			ClientsConnected:     5,
+			ClientsMaximum:       7,
+			MessagesReceived:     10,
+			MessagesSent:         11,
+			MessagesDropped:      20,
+			PacketsReceived:      12,
+			PacketsSent:          13,
+			Retained:             15,
+			Inflight:             16,
+			InflightDropped:      17,
+			InflightQuotaDropped: 18,
 		},
 	}
-	sysInfoJSON = []byte(`{"version":"2.0.0","started":1,"time":0,"uptime":2,"bytes_received":3,"bytes_sent":4,"clients_connected":5,"clients_disconnected":0,"clients_maximum":7,"clients_total":0,"messages_received":10,"messages_sent":11,"messages_dropped":20,"retained":15,"inflight":16,"inflight_dropped":17,"subscriptions":0,"packets_received":12,"packets_sent":13,"memory_alloc":0,"threads":0,"t":"info","id":"id"}`)
+	sysInfoJSON = []byte(`{"version":"2.0.0","started":1,"time":0,"uptime":2,"bytes_received":3,"bytes_sent":4,"clients_connected":5,"clients_disconnected":0,"clients_maximum":7,"clients_total":0,"messages_received":10,"messages_sent":11,"messages_dropped":20,"retained":15,"inflight":16,"inflight_dropped":17,"inflight_quota_dropped":18,"subscriptions":0,"packets_received":12,"packets_sent":13,"memory_alloc":0,"threads":0,"t":"info","id":"id"}`)
 )
 
 func TestClientMarshalBinary(t *testing.T) {
