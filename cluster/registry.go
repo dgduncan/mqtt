@@ -99,6 +99,27 @@ func (r *registry) owner(id string) (owner, bool) {
 	return o, ok
 }
 
+// claimedSince returns node's claim on a client's session if, in this node's copy of the
+// registry, node is the current owner with an epoch after the given one. The result is
+// what the claim returned when it was applied, except that Older is limited to the owners
+// the registry remembers. It lets a node whose claim committed, but whose reply was lost,
+// carry on with that claim instead of claiming again or giving up.
+func (r *registry) claimedSince(id, node string, after uint64) (claimResult, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	cur, ok := r.owners[id]
+	if !ok || cur.Node != node || cur.Epoch <= after {
+		return claimResult{}, false
+	}
+
+	res := claimResult{Epoch: cur.Epoch}
+	if h := r.history[id]; len(h) > 0 {
+		res.Prev = h[0]
+		res.Older = append([]owner(nil), h[1:]...)
+	}
+	return res, true
+}
+
 // Apply applies a registry command. A claim returns a claimResult, with a zero epoch if a
 // conditional claim was refused, and a release returns true if the claim was released.
 func (r *registry) Apply(l *raft.Log) any {
@@ -315,6 +336,10 @@ type raftLog struct {
 func (w *raftLog) Write(b []byte) (int, error) {
 	msg := strings.TrimSpace(string(b))
 	switch {
+	case strings.Contains(msg, "using fallback address"):
+		// raftAddresses doesn't know a voter which has left gossip; raft dials its
+		// configured address instead, on every request, until the leader removes it.
+		w.log.Debug(msg)
 	case strings.HasPrefix(msg, "[ERROR]"):
 		w.log.Error(msg)
 	case strings.HasPrefix(msg, "[WARN]"):
@@ -323,6 +348,33 @@ func (w *raftLog) Write(b []byte) (int, error) {
 		w.log.Debug(msg)
 	}
 	return len(b), nil
+}
+
+// raftAddresses resolves raft server IDs to the addresses nodes currently advertise over
+// gossip. The raft configuration records each voter's address when it was added, and only
+// the leader can update it, so a node which comes back at a new address (a replaced pod)
+// would otherwise be unreachable until a leader is elected, which may need that node's
+// vote: with no leader, the remaining voters keep calling elections at the old address.
+// Node names identify nodes, so the gossip address for a voter's ID is its current one.
+// IDs gossip doesn't know fall back to the configured address.
+type raftAddresses struct {
+	c *Cluster
+}
+
+var errAddressUnknown = errors.New("node not in gossip membership")
+
+func (a raftAddresses) ServerAddr(id raft.ServerID) (raft.ServerAddress, error) {
+	if string(id) == a.c.opts.NodeName {
+		return raft.ServerAddress(a.c.stream.Addr().String()), nil
+	}
+
+	a.c.membersMu.Lock()
+	m, ok := a.c.members[string(id)]
+	a.c.membersMu.Unlock()
+	if !ok || !m.ok {
+		return "", errAddressUnknown
+	}
+	return raft.ServerAddress(net.JoinHostPort(m.addr, itoa(m.meta.Raft))), nil
 }
 
 // reconcileRaft makes the raft configuration match the gossip membership: nodes which

@@ -63,6 +63,8 @@ const (
 	defaultLeaseTimeout  = time.Second * 10
 	leaveTimeout         = time.Second * 5
 	reconcileInterval    = time.Millisecond * 500
+	deadNodeReclaimTime  = time.Second * 5
+	rejoinInterval       = time.Second * 2
 )
 
 var (
@@ -133,6 +135,10 @@ type Options struct {
 
 	// Memberlist is an optional base gossip configuration. Defaults to
 	// memberlist.DefaultLANConfig(). Its Name, Delegate, Events and Logger are overwritten.
+	// A zero DeadNodeReclaimTime is set to 5 seconds, so a node which failed can rejoin
+	// under the same name at a new address (a replaced pod) once it is declared dead;
+	// memberlist otherwise refuses it until the dead node is forgotten. Set it negative to
+	// keep memberlist's behaviour.
 	Memberlist *memberlist.Config
 
 	// Raft is an optional base raft configuration. Defaults to raft.DefaultConfig(). Its
@@ -334,6 +340,9 @@ func (c *Cluster) start() error {
 	}
 
 	mc.Name = c.opts.NodeName
+	if mc.DeadNodeReclaimTime == 0 {
+		mc.DeadNodeReclaimTime = deadNodeReclaimTime
+	}
 	if c.opts.BindAddr != "" {
 		mc.BindAddr = c.opts.BindAddr
 	}
@@ -378,7 +387,36 @@ func (c *Cluster) start() error {
 		return c.bootstrap()
 	}
 
+	c.wg.Add(1)
+	go c.rejoinLoop()
 	return nil
+}
+
+// rejoinLoop joins the seeds again every rejoinInterval while this node is out of contact
+// with the registry. A node replaced under the same name at a new address can join while
+// its peers still hold its predecessor as alive, and they refuse the new address. Once they
+// declare the predecessor dead they would accept it, but only hear it again when it next
+// exchanges state with them, which memberlist does every PushPullInterval (30 seconds by
+// default). Meanwhile the registry may have no quorum. Joining again exchanges state at once.
+func (c *Cluster) rejoinLoop() {
+	defer c.wg.Done()
+	t := time.NewTicker(rejoinInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-c.done:
+			return
+		case <-t.C:
+		}
+		if c.gossipDown.Load() || c.inContact() {
+			continue
+		}
+		if n, err := c.ml.Join(c.opts.Seeds); err != nil {
+			c.log.Debug("rejoining cluster seeds failed", "seeds", c.opts.Seeds, "error", err)
+		} else {
+			c.log.Debug("rejoined cluster seeds", "seeds", c.opts.Seeds, "contacted", n)
+		}
+	}
 }
 
 // bootstrap makes this node the only voter of a new registry.
@@ -409,10 +447,11 @@ func (c *Cluster) startRaft() error {
 		advertise: &net.TCPAddr{IP: c.ml.LocalNode().Addr, Port: c.raftPort},
 	}
 	transport := raft.NewNetworkTransportWithConfig(&raft.NetworkTransportConfig{
-		Stream:  c.stream,
-		MaxPool: 3,
-		Timeout: c.opts.WriteTimeout,
-		Logger:  rc.Logger,
+		Stream:                c.stream,
+		MaxPool:               3,
+		Timeout:               c.opts.WriteTimeout,
+		Logger:                rc.Logger,
+		ServerAddressProvider: raftAddresses{c: c},
 	})
 
 	logs, stable, snaps := c.opts.RaftLogStore, c.opts.RaftStableStore, c.opts.RaftSnapshotStore

@@ -361,20 +361,60 @@ func (c *Cluster) applyLocal(ctx context.Context, cmd []byte) (any, error) {
 	return f.Response(), nil
 }
 
+// claimRecoveryWait is how long a node whose claim failed after it was sent waits for the
+// claim to appear in its own copy of the registry, in case it committed but the reply was
+// lost. A committed entry reaches followers with the leader's next heartbeat.
+const claimRecoveryWait = time.Millisecond * 500
+
+// claimReplyWait is how long a claim waits for the leader's reply before it also watches
+// this node's copy of the registry for the claim: a tenth of ClaimTimeout. The previous
+// holder of a session drops it ClaimTimeout after it sees the claim, so a claim whose reply
+// is lost must be taken up well within ClaimTimeout, not when the request times out.
+func (c *Cluster) claimReplyWait() time.Duration {
+	return c.opts.ClaimTimeout / 10
+}
+
 // propose applies a registry command through the leader, retrying through leader
 // elections until ctx is done.
 func (c *Cluster) propose(ctx context.Context, t byte, cmd, body []byte) (any, []byte, error) {
+	return c.proposeOnce(ctx, t, cmd, body, nil)
+}
+
+// proposeOnce is propose for a command which mustn't be applied twice. An attempt can fail
+// after the command was committed: the leader's reply may be lost, or its leadership lost
+// once the entry was appended. So after a failed attempt, committed is asked whether this
+// node's copy of the registry shows that the command took effect, and its result is used
+// instead of proposing the command again. A request to the leader which has no reply
+// within claimReplyWait is also abandoned as soon as committed reports the command. If
+// every attempt fails, committed is asked again for up to claimRecoveryWait before giving
+// up.
+func (c *Cluster) proposeOnce(ctx context.Context, t byte, cmd, body []byte, committed func() (any, bool)) (any, []byte, error) {
 	started := time.Now()
 	var lastErr error
-	unavailable := func(cause error) error {
-		return fmt.Errorf("registry %s failed after %s: %w", registryRequestName(t), time.Since(started),
+	attempted := false
+	unavailable := func(cause error) (any, []byte, error) {
+		if committed != nil && attempted {
+			if res, ok := c.awaitCommitted(committed); ok {
+				c.log.Info("registry request succeeded although its reply was lost",
+					"request", registryRequestName(t), "elapsed", time.Since(started), "error", lastErr)
+				return res, nil, nil
+			}
+		}
+		return nil, nil, fmt.Errorf("registry %s failed after %s: %w", registryRequestName(t), time.Since(started),
 			errors.Join(ErrNoQuorum, cause, lastErr))
+	}
+	recovered := func() (any, bool) {
+		if committed == nil || !attempted {
+			return nil, false
+		}
+		return committed()
 	}
 	for {
 		if err := ctx.Err(); err != nil {
-			return nil, nil, unavailable(err)
+			return unavailable(err)
 		}
 		if c.raft.State() == raft.Leader {
+			attempted = true
 			res, err := c.applyLocal(ctx, cmd)
 			if !errors.Is(err, errNotLeader) {
 				return res, nil, err
@@ -384,7 +424,13 @@ func (c *Cluster) propose(ctx context.Context, t byte, cmd, body []byte) (any, [
 			}
 		} else if _, leader := c.raft.LeaderWithID(); leader != "" {
 			if addr := c.peerAddr(string(leader)); addr != "" {
-				resp, err := c.call(ctx, addr, t, body)
+				attempted = true
+				resp, res, ok, err := c.callWatching(ctx, addr, t, body, committed)
+				if ok {
+					c.log.Info("registry request succeeded although its reply was lost",
+						"request", registryRequestName(t), "elapsed", time.Since(started))
+					return res, nil, nil
+				}
 				if err == nil {
 					return nil, resp, nil
 				}
@@ -396,12 +442,77 @@ func (c *Cluster) propose(ctx context.Context, t byte, cmd, body []byte) (any, [
 			lastErr = errLeaderUnknown
 		}
 
+		if res, ok := recovered(); ok {
+			c.log.Info("registry request succeeded although its reply was lost",
+				"request", registryRequestName(t), "elapsed", time.Since(started), "error", lastErr)
+			return res, nil, nil
+		}
+
 		select {
 		case <-ctx.Done():
-			return nil, nil, unavailable(ctx.Err())
+			return unavailable(ctx.Err())
 		case <-c.done:
-			return nil, nil, unavailable(net.ErrClosed)
+			return nil, nil, fmt.Errorf("registry %s failed after %s: %w", registryRequestName(t), time.Since(started),
+				errors.Join(ErrNoQuorum, net.ErrClosed, lastErr))
 		case <-time.After(time.Millisecond * 50):
+		}
+	}
+}
+
+// callWatching sends a request to the leader like call. If committed is set and there is
+// no reply within claimReplyWait, it also polls committed, and returns its result (with
+// ok) as soon as it reports the command, abandoning the request.
+func (c *Cluster) callWatching(ctx context.Context, addr string, t byte, body []byte, committed func() (any, bool)) (resp []byte, res any, ok bool, err error) {
+	if committed == nil {
+		resp, err = c.call(ctx, addr, t, body)
+		return resp, nil, false, err
+	}
+
+	callCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	type reply struct {
+		resp []byte
+		err  error
+	}
+	replies := make(chan reply, 1)
+	go func() {
+		resp, err := c.call(callCtx, addr, t, body)
+		replies <- reply{resp, err}
+	}()
+
+	wait := time.NewTimer(c.claimReplyWait())
+	defer wait.Stop()
+	var poll <-chan time.Time
+	for {
+		select {
+		case r := <-replies:
+			return r.resp, nil, false, r.err
+		case <-wait.C:
+			tick := time.NewTicker(time.Millisecond * 10)
+			defer tick.Stop()
+			poll = tick.C
+		case <-poll:
+			if res, ok := committed(); ok {
+				return nil, res, true, nil
+			}
+		}
+	}
+}
+
+// awaitCommitted polls committed for up to claimRecoveryWait.
+func (c *Cluster) awaitCommitted(committed func() (any, bool)) (any, bool) {
+	deadline := time.Now().Add(claimRecoveryWait)
+	for {
+		if res, ok := committed(); ok {
+			return res, true
+		}
+		if time.Now().After(deadline) {
+			return nil, false
+		}
+		select {
+		case <-c.done:
+			return nil, false
+		case <-time.After(time.Millisecond * 10):
 		}
 	}
 }
@@ -410,7 +521,7 @@ func (c *Cluster) propose(ctx context.Context, t byte, cmd, body []byte) (any, [
 func (c *Cluster) claim(ctx context.Context, id string) (claimResult, error) {
 	body := appendString(nil, id)
 	body = appendString(body, c.opts.NodeName)
-	res, resp, err := c.propose(ctx, frameClaimRequest, encodeClaim(id, c.opts.NodeName), body)
+	res, resp, err := c.proposeOnce(ctx, frameClaimRequest, encodeClaim(id, c.opts.NodeName), body, c.claimCommitted(id))
 	if err != nil {
 		return claimResult{}, err
 	}
@@ -421,13 +532,26 @@ func (c *Cluster) claim(ctx context.Context, id string) (claimResult, error) {
 	return decodeClaimResult(resp)
 }
 
+// claimCommitted reports a claim on a client's session by this node which has committed
+// since it was called, as seen in this node's copy of the registry. A claim whose reply is
+// lost still takes effect: the node holding the session gives it up once it sees the claim.
+// If the claimant then refused the client, nobody would take the session over and it would
+// be dropped, so the claimant carries on with the committed claim instead.
+func (c *Cluster) claimCommitted(id string) func() (any, bool) {
+	before, _ := c.registry.owner(id)
+	return func() (any, bool) {
+		res, ok := c.registry.claimedSince(id, c.opts.NodeName, before.Epoch)
+		return res, ok
+	}
+}
+
 // claimIf records this node as the owner of a client's session, if it is unowned or owned
 // by expected. A refused claim returns a zero epoch.
 func (c *Cluster) claimIf(ctx context.Context, id, expected string) (claimResult, error) {
 	body := appendString(nil, id)
 	body = appendString(body, c.opts.NodeName)
 	body = appendString(body, expected)
-	res, resp, err := c.propose(ctx, frameClaimRequest, encodeClaimIf(id, c.opts.NodeName, expected), body)
+	res, resp, err := c.proposeOnce(ctx, frameClaimRequest, encodeClaimIf(id, c.opts.NodeName, expected), body, c.claimCommitted(id))
 	if err != nil {
 		return claimResult{}, err
 	}
