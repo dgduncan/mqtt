@@ -413,6 +413,14 @@ func (s *Server) bindNamespace(cl *Client, pk packets.Packet) (*Server, packets.
 	}
 	identity, err := r.authenticate(cl, pk)
 	n := identity.Namespace
+	if observe := s.Options.OnNamespaceAuth; observe != nil {
+		event := NamespaceAuthEvent{Remote: cl.Net.Remote}
+		if err == nil && n != nil && identity.Principal != "" {
+			event.Scope = n.Scope()
+			event.Authenticated = true
+		}
+		observe(event)
+	}
 	if err != nil || n == nil || identity.Principal == "" {
 		return nil, packets.ErrBadUsernameOrPassword
 	}

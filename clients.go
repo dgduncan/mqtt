@@ -115,12 +115,14 @@ func (cl *Clients) GetByListener(id string) []*Client {
 // Client contains information about a client known by the broker.
 type Client struct {
 	identity     NamespaceIdentity // bound once, before session admission
-	Properties   ClientProperties  // client properties
-	State        ClientState       // the operational state of the client.
-	Net          ClientConnection  // network connection state of the client
-	ID           string            // the client id.
-	ops          *ops              // ops provides a reference to server ops.
-	sync.RWMutex                   // mutex
+	transport    NamespaceTransportGuard
+	activity     *connectionActivity
+	Properties   ClientProperties // client properties
+	State        ClientState      // the operational state of the client.
+	Net          ClientConnection // network connection state of the client
+	ID           string           // the client id.
+	ops          *ops             // ops provides a reference to server ops.
+	sync.RWMutex                  // mutex
 }
 
 // Identity returns the authenticated namespace and principal. It is zero for
@@ -381,8 +383,12 @@ func (cl *Client) ClearExpiredInflights(now, maximumExpiry int64) []uint16 {
 // Read reads incoming packets from the connected client and transforms them into
 // packets to be handled by the packetHandler.
 func (cl *Client) Read(packetHandler ReadFn) error {
-	var err error
+	return cl.read(func(cl *Client, pk packets.Packet, _ bool) error {
+		return packetHandler(cl, pk)
+	}, nil)
+}
 
+func (cl *Client) read(packetHandler func(*Client, packets.Packet, bool) error, guard NamespacePacketGuard) error {
 	for {
 		if cl.Closed() {
 			return nil
@@ -390,21 +396,31 @@ func (cl *Client) Read(packetHandler ReadFn) error {
 
 		cl.refreshDeadline(cl.State.Keepalive)
 		fh := new(packets.FixedHeader)
-		err = cl.ReadFixedHeader(fh)
+		size, err := cl.readFixedHeader(fh)
+		var decision Admission
+		if guard != nil && size > 0 && (fh.Type == packets.Publish || fh.Type == packets.Subscribe || fh.Type == packets.Unsubscribe) {
+			decision = guard.AdmitPacket(cl.identity.Principal, cl.ID, fh.Type, size)
+		}
 		if err != nil {
 			return err
+		}
+		if decision.Action == Disconnect {
+			return &guardDisconnect{decision}
 		}
 
 		pk, err := cl.ReadPacket(fh)
 		if err != nil {
 			return err
 		}
+		if cl.activity != nil && fh.Type != packets.Pingreq {
+			cl.activity.last.Store(time.Now().UnixNano())
+		}
 
 		// While more packets from the client are already buffered, hold replies (such as
 		// acknowledgements) to write them together once those packets are processed.
 		cl.State.corked.Store(cl.Net.bconn.Buffered() > 0)
 
-		err = packetHandler(cl, pk) // Process inbound packet.
+		err = packetHandler(cl, pk, decision.Action == Reject)
 		if err != nil {
 			return err
 		}
@@ -422,6 +438,10 @@ func (cl *Client) uncork() error {
 	cl.State.corked.Store(false)
 	cl.Lock()
 	defer cl.Unlock()
+	if cl.activity != nil && cl.Net.outbuf != nil {
+		cl.activity.writing.Store(time.Now().UnixNano())
+		defer cl.activity.writing.Store(0)
+	}
 	return cl.flushOutbuf()
 }
 
@@ -495,32 +515,38 @@ func (cl *Client) IsTakenOver() bool {
 
 // ReadFixedHeader reads in the values of the next packet's fixed header.
 func (cl *Client) ReadFixedHeader(fh *packets.FixedHeader) error {
+	_, err := cl.readFixedHeader(fh)
+	return err
+}
+
+func (cl *Client) readFixedHeader(fh *packets.FixedHeader) (int, error) {
 	if cl.Net.bconn == nil {
-		return ErrConnectionClosed
+		return 0, ErrConnectionClosed
 	}
 
 	b, err := cl.Net.bconn.ReadByte()
 	if err != nil {
-		return err
+		return 0, err
 	}
 
 	err = fh.Decode(b)
 	if err != nil {
-		return err
+		return 0, err
 	}
 
 	var bu int
 	fh.Remaining, bu, err = packets.DecodeLength(cl.Net.bconn)
 	if err != nil {
-		return err
+		return 0, err
 	}
 
-	if cl.ops.options.Capabilities.MaximumPacketSize > 0 && uint32(fh.Remaining+1) > cl.ops.options.Capabilities.MaximumPacketSize {
-		return packets.ErrPacketTooLarge // [MQTT-3.2.2-15]
+	size := 1 + bu + fh.Remaining
+	if limit := cl.ops.options.Capabilities.MaximumPacketSize; limit > 0 && uint32(size) > limit {
+		return size, packets.ErrPacketTooLarge // [MQTT-3.2.2-15]
 	}
 
 	atomic.AddInt64(&cl.ops.info.BytesReceived, int64(bu+1))
-	return nil
+	return size, nil
 }
 
 // ReadPacket reads the remaining buffer into an MQTT packet.
@@ -661,9 +687,19 @@ func (cl *Client) WritePacket(pk packets.Packet) error {
 		return packets.ErrPacketTooLarge // [MQTT-3.1.2-24] [MQTT-3.1.2-25]
 	}
 
+	if cl.transport != nil && pk.FixedHeader.Type == packets.Publish {
+		if err := cl.reserveDelivery(buf.Len()); err != nil {
+			return err
+		}
+	}
+
 	n, err := func() (int64, error) {
 		cl.Lock()
 		defer cl.Unlock()
+		if cl.activity != nil {
+			cl.activity.writing.Store(time.Now().UnixNano())
+			defer cl.activity.writing.Store(0)
+		}
 		if len(cl.State.outbound) == 0 && !cl.State.corked.Load() {
 			if cl.Net.outbuf == nil {
 				return buf.WriteTo(cl.Net.Conn)
@@ -696,6 +732,9 @@ func (cl *Client) WritePacket(pk packets.Packet) error {
 	}
 
 	atomic.AddInt64(&cl.ops.info.BytesSent, n)
+	if cl.activity != nil && pk.FixedHeader.Type != packets.Pingresp {
+		cl.activity.last.Store(time.Now().UnixNano())
+	}
 	atomic.AddInt64(&cl.ops.info.PacketsSent, 1)
 	if pk.FixedHeader.Type == packets.Publish {
 		atomic.AddInt64(&cl.ops.info.MessagesSent, 1)

@@ -9,45 +9,49 @@ The embedding application supplies plan thresholds and customer messaging.
 
 ### P0 — Publish admission and reconnects
 
-- [ ] Count the full MQTT fixed header in `Client.ReadFixedHeader`, including
+- [x] Count the full MQTT fixed header in `Client.ReadFixedHeader`, including
       the encoded Remaining Length. Test exact limits and one byte over at
-      each length width. The 262,144-byte limit currently admits 262,147.
-- [ ] Measure attempted PUBLISH counts and encoded bytes per client and
+      each length width, including the 262,144-byte limit.
+- [x] Measure attempted PUBLISH counts and encoded bytes per client and
       namespace, including refusals. Check size and load as early as possible
       before allocating the body. Keep accepted ingress and successful
       delivery counters separate for accounting.
-- [ ] Extend [namespace admission](namespace_hook.go) with an optional
+- [x] Extend [namespace admission](namespace_hook.go) with an optional
       decision carrying allow, reject or disconnect, reason and retry delay.
       Preserve existing hooks and MQTT 3.1.1 and 5 refusal behaviour. Support
       observation mode that records the proposed action without applying it.
-- [ ] Use local token buckets for bursts and sustained load. Keep per-packet
+- [x] Use local token buckets for bursts and sustained load. Keep per-packet
       decisions free of network calls. Distinguish client abuse from tenant
       budget exhaustion and allowance holds so a shared limit cannot cause
       every device to accrue strikes.
-- [ ] Share escalating cooldowns through Valkey across member changes. Key
+- [x] Share escalating cooldowns through Valkey across member changes. Key
       them by namespace generation, authenticated principal and client ID.
       Bound state, expire old strikes and test concurrent reconnects, member
       restarts, store outages and isolation between identical client IDs.
-- [ ] Verify per-namespace retained count, retained bytes, offline queue
-      bytes and idle eviction across session moves and recovery. Add missing
-      enforcement and test that deletion or expiry releases capacity.
+- [x] Evict idle connections independently of keepalive pings. Exercise
+      a live subscriber, a stalled subscriber and an idle device together.
+- [ ] Enforce retained count, retained bytes and offline queue bytes across
+      members. Test concurrent writes to the last slot, retained overwrite,
+      session transfers, recovery and capacity release on deletion or expiry.
+      Existing replay tests cover correctness of delivery and metering only.
 
 ### P1 — Connection and delivery pressure
 
-- [ ] Expose connection attempt and authentication outcome events for host
+- [x] Expose connection attempt and authentication outcome events for host
       policy. Check cooldowns after authentication and before taking over
       an existing session. Test shared credentials and fleet reconnects.
-- [ ] Budget final subscriber bytes across members, including fan-out,
+- [x] Budget final subscriber bytes across members, including fan-out,
       replay and retries. Bound slow subscribers and subscription churn.
       Test mixed QoS, cross-member delivery and bounded queues.
-- [ ] Export bounded metrics for attempted, accepted and refused traffic,
+- [x] Export bounded metrics for attempted, accepted and refused traffic,
       disconnects and cooldowns by reason. Provide per-device events to the
       host without high-cardinality metric labels or per-packet logging.
-- [ ] Run a three-member test with nine healthy namespaces and one flooding
-      namespace. Compare observation and enforcement with the same nine
-      running alone. Verify zero cross-tenant deliveries. For each healthy
-      namespace, require zero unexpected disconnects, zero message loss and
-      less than 10% increase in p99 delivery latency.
+- [x] Run the [three-member pressure comparison](benchmark-results/2026-12-21-tenant-guardrails/REPORT.md)
+      with nine healthy namespaces and one flooding namespace. Verify zero
+      cross-tenant deliveries, unexpected healthy disconnects or message loss.
+- [ ] Keep the p99 delivery latency increase below 10% for every healthy
+      namespace. Repeat on dedicated nodes with longer samples and alternating
+      phase order to distinguish host variance from broker contention.
 
 ### P2 — Adaptive limits
 

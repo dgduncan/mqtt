@@ -118,14 +118,114 @@ to those same samples. TakeUsage hands off a delta only once. Sync retries
 do not consume it. A crash can lose changes since the last successful
 checkpoint. The shared counter is not an invoice journal.
 
+## Optional tenant guardrails
+
+Set `Options.Guardrails` when registering the namespace. Nil leaves the
+new policies disabled. A non-nil configuration starts in `Observe` by
+default. The hook copies the configuration, including the cooldown slice.
+All members should use the same profile and distinct member slots.
+
+This sample matches the free-tier experiment. The application still sets
+the accepted-publish limits to 50 per client and 500 per tenant in Options.
+
+```go
+guards := &tenant.Guardrails{
+    Mode: tenant.Observe, MaxDevices: 1024, EventBuffer: 64,
+    ReportPerSecond: 100,
+    SustainedPerSecond: 200, ConsecutiveSeconds: 3,
+    ImmediatePerSecond: 1000,
+    ClientBytes: tenant.Rate{PerSecond: 2 << 20, Burst: 8 << 20},
+    TenantBytes: tenant.Rate{PerSecond: 10 << 20, Burst: 32 << 20},
+    ClientConnects: tenant.Rate{PerSecond: 0.5, Burst: 5},
+    TenantConnects: tenant.Rate{PerSecond: 20, Burst: 100},
+    IdleTimeout: 10 * time.Minute,
+    Cooldowns: []time.Duration{
+        5 * time.Second, 30 * time.Second, 2 * time.Minute,
+        10 * time.Minute, 30 * time.Minute,
+    },
+    ResetAfter: 30 * time.Minute,
+}
+```
+
+Use `tenant.Enforce` to apply proposed actions. Existing subscription,
+accepted-publish and monthly allowance limits apply in both modes. No
+mode changes the broker's maximum packet size. The broker counts the
+first byte, the actual Remaining Length encoding and the body.
+
+### Traffic and admission
+
+- `GuardStats` counts PUBLISH attempts and declared wire sizes after a
+  valid fixed header, including oversized, incomplete and ACL-denied
+  frames. A header alone can trigger a flood disconnect. A soft refusal
+  still decodes the body for protocol checks, aliases, ACLs and packet IDs.
+  MQTT 5 uses 0x97 for negative PUBACK or PUBREC. QoS 0 gets no reply.
+  MQTT 3.1.1 closes on refused QoS 1 or 2. Oversize errors take precedence.
+- The report and sustained thresholds use adjacent one-second windows
+  anchored at the first attempt. The immediate threshold uses a rolling
+  second, keeping up to that many timestamps per active device. Idle
+  records expire after at least two seconds and a full bucket refill.
+  `DeviceAttempts` reports the local record for a principal and client ID.
+- Client byte, connect and subscription-change budgets are local.
+  `SubscriptionChanges` counts SUBSCRIBE and UNSUBSCRIBE packets together.
+  Tenant rates and bursts are split between fixed member slots. A fleet
+  landing on one member can exhaust that share while other members have
+  credit. A frame over its byte burst can never fit. Size bursts for the
+  maximum legitimate frame on **each** member.
+- `GuardStats().Decisions` uses fixed reason names. `PublishRefusals`
+  distinguishes normal client limits, shared limits and allowance holds.
+  `Snapshot` and the monthly ledger continue to meter accepted traffic.
+  The nonblocking `GuardEvents()` channel carries proposed actions,
+  device identity, observed value, limit and retry delay. It is nil when
+  EventBuffer is zero. Count lost events with `LostEvents`. Keep device
+  identifiers out of metric labels and protect this stream like user data.
+- The host can set `mqtt.Options.OnNamespaceAuth` to observe the remote
+  address and authentication outcome. Only successful authentication
+  includes a scope. A successful identity check can still be followed by
+  a refused session. Source-IP policy and proxy trust belong at the edge.
+
+### Cooldowns and connection pressure
+
+Cooldowns require a Ledger. Only an enforced individual flood, sustained
+publish violation or subscription churn can earn a strike. A shared
+budget, allowance hold, idle timeout or refused reconnect never does.
+After authentication and before session takeover the broker checks the
+active penalty. It records a new strike once at forced disconnect.
+Observation mode makes no cooldown store calls. No packet admission
+callback contacts Valkey.
+
+The ledger uses server time, the broker group prefix, namespace ID,
+generation and a digest of principal and client ID. Concurrent strikes
+during a penalty coalesce. Entries reset after inactivity and the two
+keys expire after `ResetAfter`. `MaxDevices` bounds the local device table
+and the shared strike table separately. A full local table refuses new
+tracked operations in enforcement mode. A full shared table preserves
+existing strikes and reports `guard_capacity`. A failed write cannot
+guarantee a penalty on another member. A failed check refuses admission
+and reports `cooldown_store`. Set pool timeouts as well as `StoreTimeout`
+(default 500 ms).
+
+Optional `TenantDeliveryBytes` prices each final encoded PUBLISH, including
+fan-out, retained replay and retries. A subscriber can wait up to
+`MaxDeliveryWait` for reserved bytes. The default is zero. Beyond that
+wait, enforcement closes the connection so persistent QoS state can be
+replayed. A cancelled reservation is conservatively charged to the local
+bucket. The usage meter only counts successful writes. `WriteTimeout`
+bounds blocked socket writes. `IdleTimeout` counts activity in either
+direction and ignores keepalive pings. Both are checked on the broker's
+one-second maintenance tick.
+
 ## Tests
 
 ```sh
 go test -race ./hooks/tenant
 go test -race -count=3 -run '^TestDistributedNamespaceUsageHook$' ./cluster
+go test -race -count=1 -run 'Test(DistributedTenantGuard|TenantGuard)' ./cluster
+MQTT_TEST_GUARD_PRESSURE=1 go test -v -count=1 -run '^TestTenantGuardPressure$' ./cluster
 ```
 
 The wire test runs three broker instances and uses an in-memory test store
 by default. Set `MQTT_TEST_TENANT_VALKEY_ADDR` to a disposable private
 Valkey endpoint such as `127.0.0.1:6379` for the same test against a real
-server. Each run writes a new test hash.
+server. Each run uses an independent prefix. The optional pressure test
+logs per-tenant p99 changes separately from its delivery assertions.
+See the [local results](../../benchmark-results/2026-12-21-tenant-guardrails/REPORT.md).

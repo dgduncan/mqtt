@@ -2,7 +2,64 @@
 
 package mqtt
 
-import "github.com/dgduncan/mqtt/v3/packets"
+import (
+	"time"
+
+	"github.com/dgduncan/mqtt/v3/packets"
+)
+
+// Admission is an optional namespace policy decision. Reason and RetryAfter
+// are host diagnostics. The broker only sends standard MQTT reason codes.
+type Admission struct {
+	Action     AdmissionAction
+	Reason     string
+	RetryAfter time.Duration
+}
+
+type AdmissionAction uint8
+
+const (
+	Allow AdmissionAction = iota
+	Reject
+	Disconnect
+)
+
+// NamespacePacketGuard runs after reading a complete fixed header, before
+// allocating a body. It must not block. Only PUBLISH supports soft rejection.
+// SUBSCRIBE and UNSUBSCRIBE limits must request Disconnect to stop churn.
+type NamespacePacketGuard interface {
+	AdmitPacket(principal, clientID string, packetType byte, wireBytes int) Admission
+}
+
+// NamespaceConnectionGuard runs outside broker locks. AdmitConnect follows
+// authentication, before session claim. OnGuardDisconnect runs once on a
+// forced packet guard disconnect, before closing the connection. These
+// lifecycle callbacks may perform bounded shared-store operations.
+type NamespaceConnectionGuard interface {
+	AdmitConnect(principal, clientID string) Admission
+	OnGuardDisconnect(principal, clientID string, decision Admission)
+}
+
+// NamespaceTransportGuard can pace final PUBLISH writes and inspect live
+// connection activity on the broker's maintenance tick. An allowed delivery
+// with a delay reserves its bytes now and waits only on the subscriber.
+type NamespaceTransportGuard interface {
+	WatchConnections() bool
+	CheckConnection(principal, clientID string, idle, stalled time.Duration) Admission
+	AdmitDelivery(principal, clientID string, wireBytes int) Admission
+}
+
+// NamespaceAuthEvent contains no credentials or unverified tenant identifiers.
+type NamespaceAuthEvent struct {
+	Remote        string
+	Scope         NamespaceScope // populated only on success
+	Authenticated bool
+}
+
+type guardDisconnect struct{ decision Admission }
+
+func (*guardDisconnect) Error() string { return "namespace guard disconnected client" }
+func (*guardDisconnect) Unwrap() error { return packets.ErrQuotaExceeded }
 
 // NamespaceHook can veto authorized operations and observe customer traffic.
 // Calls are concurrent and synchronous. Implementations should use local

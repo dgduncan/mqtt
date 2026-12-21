@@ -30,11 +30,17 @@ func testNamespaceACL(id NamespaceIdentity, clientID, topic string, write bool) 
 
 func newNamespaceFixture(t *testing.T) *namespaceFixture {
 	t.Helper()
+	return newNamespaceFixtureWithObserver(t, nil)
+}
+
+func newNamespaceFixtureWithObserver(t *testing.T, observer func(NamespaceAuthEvent)) *namespaceFixture {
+	t.Helper()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	f := &namespaceFixture{wire: New(&Options{Logger: logger})}
 	f.server = New(&Options{
-		Logger:       logger,
-		InlineClient: true,
+		Logger:          logger,
+		InlineClient:    true,
+		OnNamespaceAuth: observer,
 		AuthenticateNamespace: func(cl *Client, pk packets.Packet) (NamespaceIdentity, error) {
 			user := string(pk.Connect.Username)
 			if string(pk.Connect.Password) != "password-"+user {
@@ -211,6 +217,23 @@ func TestNamespaceRetainedAndClose(t *testing.T) {
 	expectNamespaceMessage(t, b2, "orders/1", "B", true)
 	namespacePublish(t, pubB, "orders/1", "B2", false)
 	expectNamespaceMessage(t, b, "orders/1", "B2", false)
+}
+
+func TestNamespaceAuthenticationEvents(t *testing.T) {
+	events := make(chan NamespaceAuthEvent, 2)
+	f := newNamespaceFixtureWithObserver(t, func(event NamespaceAuthEvent) { events <- event })
+	f.connect(t, "a", "device")
+	ok := <-events
+	require.True(t, ok.Authenticated)
+	require.Equal(t, f.a.Scope(), ok.Scope)
+	require.NotEmpty(t, ok.Remote)
+	wrong := namespaceConnect("a", "device")
+	wrong.Connect.Password = []byte("bad")
+	f.dial(t, wrong, packets.ErrBadUsernameOrPassword)
+	bad := <-events
+	require.False(t, bad.Authenticated)
+	require.Zero(t, bad.Scope)
+	require.NotEmpty(t, bad.Remote)
 }
 
 func TestNamespaceAuthenticationAndACL(t *testing.T) {

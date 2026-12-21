@@ -468,6 +468,30 @@ func TestClientReadFixedHeaderDecodeError(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestClientReadFixedHeaderFullSize(t *testing.T) {
+	cl, peer, _ := newTestClient()
+	defer peer.Close()
+	defer cl.Stop(nil)
+	for _, remaining := range []int{0, 127, 128, 16383, 16384, 262140, 262141, 2097151, 2097152, 268435455} {
+		var header bytes.Buffer
+		fh := packets.FixedHeader{Type: packets.Publish, Remaining: remaining}
+		fh.Encode(&header)
+		size := uint32(remaining + header.Len())
+		for _, limit := range []uint32{size, size - 1, 0, 262144} {
+			cl.Net.bconn = bufio.NewReader(bytes.NewReader(header.Bytes()))
+			cl.ops.options.Capabilities.MaximumPacketSize = limit
+			err := cl.ReadFixedHeader(new(packets.FixedHeader))
+			if limit != 0 && size > limit {
+				require.ErrorIs(t, err, packets.ErrPacketTooLarge, "size %d limit %d", size, limit)
+			} else {
+				require.NoError(t, err, "size %d limit %d", size, limit)
+			}
+		}
+	}
+	cl.Net.bconn = bufio.NewReader(bytes.NewReader([]byte{0x30, 128, 128, 128, 128, 0}))
+	require.ErrorIs(t, cl.ReadFixedHeader(new(packets.FixedHeader)), packets.ErrMalformedVariableByteInteger)
+}
+
 func TestClientReadFixedHeaderPacketOversized(t *testing.T) {
 	cl, r, _ := newTestClient()
 	cl.ops.options.Capabilities.MaximumPacketSize = 2

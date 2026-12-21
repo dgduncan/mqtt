@@ -163,6 +163,9 @@ func DecodeLength(b io.ByteReader) (n, bu int, err error) {
 		if (eb & 128) == 0 {
 			break
 		}
+		if bu == 4 { // the fourth byte cannot indicate another byte
+			return 0, bu, ErrMalformedVariableByteInteger
+		}
 
 		multiplier += 7
 		bu++

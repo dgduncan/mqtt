@@ -49,6 +49,9 @@ type Options struct {
 	MaxSyncAge time.Duration
 	Allowance  *Allowance
 	Now        func() time.Time
+	// Guardrails is opt-in. Existing publish, subscription and allowance
+	// limits remain in force even when guardrails run in observation mode.
+	Guardrails *Guardrails
 }
 
 var (
@@ -73,12 +76,14 @@ type Hook struct {
 	memberRate int
 	run        string
 	wake       chan struct{}
+	guard      *guardState
 
 	mu               sync.Mutex
 	clients          map[string]bucket
 	group            bucket
 	sweep            time.Time
 	all              Counters
+	refusals         PublishRefusals
 	periods          map[time.Time]*period
 	deltas           map[time.Time]Counters
 	connected        int64
@@ -128,6 +133,12 @@ func New(scope mqtt.NamespaceScope, opts Options) (*Hook, error) {
 	}
 	h := &Hook{scope: scope, opts: opts, memberRate: rate, run: xid.New().String(), wake: make(chan struct{}, 1),
 		clients: make(map[string]bucket), periods: make(map[time.Time]*period), deltas: make(map[time.Time]Counters)}
+	if opts.Guardrails != nil {
+		var err error
+		if h.guard, err = newGuard(opts); err != nil {
+			return nil, err
+		}
+	}
 	if opts.Allowance != nil {
 		if err := h.SetAllowance(*opts.Allowance); err != nil {
 			return nil, err
@@ -249,6 +260,7 @@ func (h *Hook) AllowPublish(id string) bool {
 	defer h.mu.Unlock()
 	now := h.opts.Now()
 	if h.held(now) {
+		h.refusals.Allowance++
 		h.request()
 		return false
 	}
@@ -256,6 +268,7 @@ func (h *Hook) AllowPublish(id string) bool {
 	if h.opts.TenantPublishRatePerSecond > 0 {
 		group = group.refill(now, h.memberRate)
 		if group.tokens < 1 {
+			h.refusals.TenantRate++
 			return false
 		}
 	}
@@ -268,8 +281,14 @@ func (h *Hook) AllowPublish(id string) bool {
 			}
 			h.sweep = now
 		}
-		b := h.clients[id].refill(now, rate)
+		b, exists := h.clients[id]
+		if !exists && h.guard != nil && h.guard.cfg.Mode == Enforce && len(h.clients) >= h.guard.cfg.MaxDevices {
+			h.refusals.Capacity++
+			return false
+		}
+		b = b.refill(now, rate)
 		if b.tokens < 1 {
+			h.refusals.ClientRate++
 			return false
 		}
 		b.tokens--

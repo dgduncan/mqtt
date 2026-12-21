@@ -100,6 +100,10 @@ type Options struct {
 	// New. In this mode only explicitly registered namespaces may admit clients.
 	AuthenticateNamespace NamespaceAuthenticator `yaml:"-" json:"-"`
 
+	// OnNamespaceAuth observes each namespace authentication attempt outside
+	// the registry lock. The callback must be concurrency-safe and nonblocking.
+	OnNamespaceAuth func(NamespaceAuthEvent) `yaml:"-" json:"-"`
+
 	// Listeners specifies any listeners which should be dynamically added on serve. Used when setting listeners by config.
 	Listeners []listeners.Config `yaml:"listeners" json:"listeners"`
 
@@ -490,6 +494,12 @@ func (s *Server) serveClient(cl *Client, pk packets.Packet) error {
 		return reason
 	}
 
+	if s.namespace != nil {
+		if err := s.admitNamespaceClient(cl); err != nil {
+			return err
+		}
+	}
+
 	go cl.WriteLoop()
 	err := s.hooks.OnConnect(cl, pk)
 	if err != nil {
@@ -561,7 +571,7 @@ func (s *Server) serveClient(cl *Client, pk packets.Packet) error {
 	}
 	s.hooks.OnSessionEstablished(cl, pk)
 	established = true
-	err = cl.Read(s.receivePacket)
+	err = s.readClient(cl)
 	if err != nil {
 		if errors.Is(err, packets.ErrPacketTooLarge) && cl.Properties.ProtocolVersion == 5 {
 			// The fixed header named a size past MaximumPacketSize. Say so
@@ -618,7 +628,11 @@ func (s *Server) readConnectionPacket(cl *Client) (pk packets.Packet, err error)
 // receivePacket processes an incoming packet for a client, and issues a disconnect to the client
 // if an error has occurred (if mqtt v5).
 func (s *Server) receivePacket(cl *Client, pk packets.Packet) error {
-	err := s.processPacket(cl, pk)
+	return s.receiveAdmittedPacket(cl, pk, false)
+}
+
+func (s *Server) receiveAdmittedPacket(cl *Client, pk packets.Packet, reject bool) error {
+	err := s.processAdmittedPacket(cl, pk, reject)
 	if err != nil {
 		if code, ok := err.(packets.Code); ok &&
 			cl.Properties.ProtocolVersion == 5 &&
@@ -773,6 +787,10 @@ func (s *Server) SendConnack(cl *Client, reason packets.Code, present bool, prop
 // processPacket processes an inbound packet for a client. Since the method is
 // typically called as a goroutine, errors are primarily for test checking purposes.
 func (s *Server) processPacket(cl *Client, pk packets.Packet) error {
+	return s.processAdmittedPacket(cl, pk, false)
+}
+
+func (s *Server) processAdmittedPacket(cl *Client, pk packets.Packet, reject bool) error {
 	var err error
 
 	switch pk.FixedHeader.Type {
@@ -787,7 +805,7 @@ func (s *Server) processPacket(cl *Client, pk packets.Packet) error {
 		if code != packets.CodeSuccess {
 			return code
 		}
-		err = s.processPublish(cl, pk)
+		err = s.processAdmittedPublish(cl, pk, reject)
 	case packets.Puback:
 		err = s.processPuback(cl, pk)
 	case packets.Pubrec:
@@ -986,6 +1004,10 @@ func (s *Server) refusePublish(cl *Client, pk packets.Packet, reason packets.Cod
 
 // processPublish processes a Publish packet.
 func (s *Server) processPublish(cl *Client, pk packets.Packet) error {
+	return s.processAdmittedPublish(cl, pk, false)
+}
+
+func (s *Server) processAdmittedPublish(cl *Client, pk packets.Packet, reject bool) error {
 	// Check the resolved topic against the namespace policy, including when
 	// the publisher sent only an alias on this connection.
 	if s.namespace != nil && pk.Properties.TopicAliasFlag && pk.Properties.TopicAlias > 0 {
@@ -1036,7 +1058,7 @@ func (s *Server) processPublish(cl *Client, pk packets.Packet) error {
 
 	// Check the authorizer and packet identifier first. A rejected publish
 	// must not enter the retained index, the peer link or the usage meter.
-	if s.namespace != nil && s.namespace.hook != nil && !cl.Net.Inline && !s.namespace.hook.AllowPublish(cl.ID) {
+	if s.namespace != nil && s.namespace.hook != nil && !cl.Net.Inline && (reject || !s.namespace.hook.AllowPublish(cl.ID)) {
 		s.namespace.hook.OnQuotaExceeded()
 		return s.refusePublish(cl, pk, packets.ErrQuotaExceeded)
 	}
@@ -2172,9 +2194,11 @@ func (s *Server) loadRetained(v []storage.Message) {
 // clearExpiredClients deletes all clients which have been disconnected for longer
 // than their given expiry intervals.
 func (s *Server) clearExpiredClients(dt int64) {
+	now := time.Now()
 	for _, client := range s.Clients.GetAll() {
 		disconnected := client.StopTime()
 		if disconnected == 0 {
+			client.checkActivity(now)
 			continue
 		}
 

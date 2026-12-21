@@ -12,7 +12,6 @@ import (
 	"log/slog"
 	"net"
 	"strconv"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1871,12 +1870,9 @@ func TestServerProcessPublishACLCheckDeny(t *testing.T) {
 			cl.Properties.ProtocolVersion = tx.protocolVersion
 			s.Clients.Add(cl)
 
-			wg := sync.WaitGroup{}
-			wg.Add(1)
+			result := make(chan error, 1)
 			go func() {
-				defer wg.Done()
-				err := s.processPublish(cl, tx.pk)
-				require.ErrorIs(t, err, tx.expectErr)
+				result <- s.processPublish(cl, tx.pk)
 				_ = w.Close()
 			}()
 
@@ -1887,8 +1883,10 @@ func TestServerProcessPublishACLCheckDeny(t *testing.T) {
 				require.Equal(t, tx.expectReponse, buf)
 			}
 
+			// Stop closes the transport before cancelling the client context.
+			// EOF alone does not prove that processPublish has returned.
+			require.ErrorIs(t, <-result, tx.expectErr)
 			require.Equal(t, tx.expectDisconnect, cl.Closed())
-			wg.Wait()
 		})
 	}
 }
