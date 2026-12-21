@@ -59,13 +59,38 @@ func (c *Cluster) Drain(ctx context.Context, opts DrainOptions) (DrainResult, er
 	}
 
 	c.log.Info("draining cluster node")
+	return c.drainClients(ctx, opts)
+}
 
+// DrainNamespace moves only this scope's sessions away from this member.
+// It continues forwarding and retains its voter role and all other tenants.
+func (c *Cluster) DrainNamespace(ctx context.Context, scope mqtt.NamespaceScope, opts DrainOptions) (DrainResult, error) {
+	v := c.partition(scope)
+	if v == nil || v.namespace == nil || !v.scopeAllowed() {
+		return DrainResult{}, ErrNamespaceUnavailable
+	}
+	v.localDrain.Store(true)
+	return v.drainClients(ctx, opts)
+}
+
+// EndNamespaceDrain allows new connections to a previously drained member.
+func (c *Cluster) EndNamespaceDrain(scope mqtt.NamespaceScope) error {
+	v := c.partition(scope)
+	if v == nil || v.namespace == nil {
+		return ErrNamespaceUnavailable
+	}
+	v.localDrain.Store(false)
+	return nil
+}
+
+func (c *Cluster) drainClients(ctx context.Context, opts DrainOptions) (DrainResult, error) {
+	var res DrainResult
 	var interval time.Duration
 	if opts.Rate > 0 {
 		interval = time.Second / time.Duration(opts.Rate)
 	}
 
-	for _, cl := range c.server.Clients.GetAll() {
+	for _, cl := range c.allClients() {
 		if cl.Net.Inline || cl.Closed() {
 			continue
 		}
@@ -92,10 +117,16 @@ func (c *Cluster) Drain(ctx context.Context, opts DrainOptions) (DrainResult, er
 		}
 	}
 
-	var offline []string
-	for _, cl := range c.server.Clients.GetAll() {
+	type move struct {
+		view *Cluster
+		id   string
+	}
+	var offline []move
+	for _, cl := range c.allClients() {
 		if !cl.Net.Inline && persistent(cl) {
-			offline = append(offline, cl.ID)
+			if v := c.clientPartition(cl); v != nil {
+				offline = append(offline, move{v, cl.ID})
+			}
 		}
 	}
 
@@ -105,7 +136,8 @@ func (c *Cluster) Drain(ctx context.Context, opts DrainOptions) (DrainResult, er
 		return res, ErrNoDrainPeers
 	}
 
-	for i, id := range offline {
+	for i, item := range offline {
+		id := item.id
 		if ctx.Err() != nil {
 			res.Failed += len(offline) - i
 			return res, ctx.Err()
@@ -114,7 +146,7 @@ func (c *Cluster) Drain(ctx context.Context, opts DrainOptions) (DrainResult, er
 		// Try each peer in turn, as one may be unable to claim sessions (just restarted, say).
 		var err error
 		for attempt := range targets {
-			if err = c.migrate(ctx, targets[(i+attempt)%len(targets)], id); err == nil || ctx.Err() != nil {
+			if err = item.view.migrate(ctx, targets[(i+attempt)%len(targets)], id); err == nil || ctx.Err() != nil {
 				break
 			}
 		}
@@ -141,6 +173,9 @@ func (c *Cluster) Draining() bool {
 // message is cleared first, as the client hasn't failed.
 func (c *Cluster) relocate(cl *mqtt.Client) {
 	atomic.StoreUint32(&cl.Properties.Will.Flag, 0)
+	if cl.Net.Conn != nil {
+		_ = cl.Net.Conn.SetWriteDeadline(time.Now().Add(c.opts.WriteTimeout))
+	}
 	_ = c.server.DisconnectClient(cl, packets.ErrUseAnotherServer)
 }
 
@@ -153,7 +188,7 @@ func persistent(cl *mqtt.Client) bool {
 }
 
 func (c *Cluster) allClientsClosed() bool {
-	for _, cl := range c.server.Clients.GetAll() {
+	for _, cl := range c.allClients() {
 		if !cl.Net.Inline && !cl.Closed() {
 			return false
 		}
@@ -197,7 +232,7 @@ func (c *Cluster) migrate(ctx context.Context, peer, id string) error {
 // claimed if the draining node still owns it (or nobody does), so a session which has
 // moved on with its client is left alone.
 func (c *Cluster) handleAdopt(id, from string) error {
-	if c.draining.Load() {
+	if c.draining.Load() || c.localDrain.Load() {
 		return ErrDraining
 	}
 
@@ -259,7 +294,14 @@ func (c *Cluster) handleAdopt(id, from string) error {
 		return err
 	}
 
+	if state.DelayedWill != nil {
+		if err := c.server.RestoreDelayedWill(cl, *state.DelayedWill); err != nil {
+			release()
+			return err
+		}
+	}
 	c.sessions.setClient(id, e, cl)
+	c.checkpoint(cl, true)
 	e.markReady()
 	c.metrics.sessionsTakenOver.Add(1)
 	return nil
@@ -271,7 +313,7 @@ func (c *Cluster) handleAdopt(id, from string) error {
 // has been paused.
 func (c *Cluster) OnPacketRead(cl *mqtt.Client, pk packets.Packet) (packets.Packet, error) {
 	if cl.Net.Inline || pk.FixedHeader.Type == packets.Connect || // connections are refused when admitted
-		time.Since(c.lastContact()) <= c.opts.LeaseTimeout {
+		c.scopeAllowed() && time.Since(c.lastContact()) <= c.opts.LeaseTimeout {
 		return pk, nil
 	}
 

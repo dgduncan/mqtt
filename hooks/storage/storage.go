@@ -33,6 +33,8 @@ type Serializable interface {
 
 // Client is a storable representation of an MQTT client.
 type Client struct {
+	Disconnected    int64            `json:"disconnected,omitempty"`
+	Principal       string           `json:"principal,omitempty"`
 	Will            ClientWill       `json:"will"`            // will topic and payload data if applicable
 	Properties      ClientProperties `json:"properties"`      // the connect properties for the client
 	Username        []byte           `json:"username"`        // the username of the client

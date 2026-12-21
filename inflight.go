@@ -17,18 +17,21 @@ type Inflight struct {
 	sync.RWMutex
 	drainMu             sync.Mutex                // serialises sending pending packets, to keep their order
 	internal            map[uint16]packets.Packet // internal contains the inflight packets
-	pending             []uint16                  // ids of packets waiting to be sent, in order; may include ids no longer pending
-	queued              map[uint16]struct{}       // ids of packets waiting to be sent
-	receiveQuota        int32                     // remaining inbound qos quota for flow control
-	sendQuota           int32                     // remaining outbound qos quota for flow control
-	maximumReceiveQuota int32                     // maximum allowed receive quota
-	maximumSendQuota    int32                     // maximum allowed send quota
+	order               map[uint16]uint64         // insertion order breaks timestamp ties, including packet ID wrap
+	nextOrder           uint64
+	pending             []uint16            // ids of packets waiting to be sent, in order; may include ids no longer pending
+	queued              map[uint16]struct{} // ids of packets waiting to be sent
+	receiveQuota        int32               // remaining inbound qos quota for flow control
+	sendQuota           int32               // remaining outbound qos quota for flow control
+	maximumReceiveQuota int32               // maximum allowed receive quota
+	maximumSendQuota    int32               // maximum allowed send quota
 }
 
 // NewInflights returns a new instance of an Inflight packets map.
 func NewInflights() *Inflight {
 	return &Inflight{
 		internal: map[uint16]packets.Packet{},
+		order:    map[uint16]uint64{},
 		queued:   map[uint16]struct{}{},
 	}
 }
@@ -39,12 +42,11 @@ func (i *Inflight) Set(m packets.Packet) bool {
 	i.Lock()
 	defer i.Unlock()
 
-	_, ok := i.internal[m.PacketID]
-	i.internal[m.PacketID] = m
+	added := i.put(m)
 	if m.Expiry < 0 {
 		i.queue(m.PacketID)
 	}
-	return !ok
+	return added
 }
 
 // SetPending adds or updates an inflight packet which is waiting to be sent, for example
@@ -54,10 +56,21 @@ func (i *Inflight) SetPending(m packets.Packet) bool {
 	i.Lock()
 	defer i.Unlock()
 
-	_, ok := i.internal[m.PacketID]
-	i.internal[m.PacketID] = m
+	added := i.put(m)
 	i.queue(m.PacketID)
-	return !ok
+	return added
+}
+
+// put records a new packet's position once, retaining it across QoS transitions.
+// i must be locked.
+func (i *Inflight) put(m packets.Packet) bool {
+	_, exists := i.internal[m.PacketID]
+	if !exists {
+		i.nextOrder++
+		i.order[m.PacketID] = i.nextOrder
+	}
+	i.internal[m.PacketID] = m
+	return !exists
 }
 
 // queue marks a packet as waiting to be sent. i must be locked.
@@ -191,7 +204,9 @@ func (i *Inflight) Clone() *Inflight {
 	defer i.RUnlock()
 	for k, v := range i.internal {
 		c.internal[k] = v
+		c.order[k] = i.order[k]
 	}
+	c.nextOrder = i.nextOrder
 	for _, id := range i.pending {
 		if _, ok := i.queued[id]; ok {
 			c.queue(id)
@@ -222,8 +237,11 @@ func (i *Inflight) GetAll(immediate bool) []packets.Packet {
 		m = append(m, v)
 	}
 
-	sort.Slice(m, func(i, j int) bool {
-		return uint16(m[i].Created) < uint16(m[j].Created)
+	sort.Slice(m, func(a, b int) bool {
+		if m[a].Created == m[b].Created {
+			return i.order[m[a].PacketID] < i.order[m[b].PacketID]
+		}
+		return m[a].Created < m[b].Created
 	})
 
 	return m
@@ -254,6 +272,7 @@ func (i *Inflight) Delete(id uint16) bool {
 
 	_, ok := i.internal[id]
 	delete(i.internal, id)
+	delete(i.order, id)
 	delete(i.queued, id)
 	i.compact()
 

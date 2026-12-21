@@ -1,5 +1,7 @@
 # Deploying a cluster
 
+For a shared broker group, follow the [native multi-tenancy deployment guide](MULTITENANCY.md) for authentication, encrypted peer traffic, durable voters and recovery.
+
 A plan for running the cluster on Vultr, GCP and other clouds with as few manual steps as
 possible. Everything after a one-time account setup is driven by CI/CD.
 

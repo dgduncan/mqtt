@@ -2178,61 +2178,37 @@ func TestPublishToSubscribersPkIgnore(t *testing.T) {
 }
 
 func TestPublishToClientServerDowngradeQos(t *testing.T) {
-	s := newServer()
-	s.Options.Capabilities.MaximumQos = 1
-
-	cl, r, w := newTestClient()
-	s.Clients.Add(cl)
-
-	_, ok := cl.State.Inflight.Get(1)
-	require.False(t, ok)
-	cl.State.packetID = 6 // just to match the same packet id (7) in the fixtures
-
-	go func() {
-		pkx := *packets.TPacketData[packets.Publish].Get(packets.TPublishQos1).Packet
-		pkx.FixedHeader.Qos = 2
-		_, _ = s.publishToClient(cl, packets.Subscription{Filter: "a/b/c", Qos: 2}, pkx)
-		time.Sleep(time.Microsecond * 100)
-		_ = w.Close()
-	}()
-
-	receiverBuf := make(chan []byte)
-	go func() {
-		buf, err := io.ReadAll(r)
-		require.NoError(t, err)
-		receiverBuf <- buf
-	}()
-
-	require.Equal(t, packets.TPacketData[packets.Publish].Get(packets.TPublishQos1).RawBytes, <-receiverBuf)
+	testPublishToClientDowngradeQos(t, 1, 2)
 }
 
 func TestPublishToClientSubscriptionDowngradeQos(t *testing.T) {
+	testPublishToClientDowngradeQos(t, 2, 1)
+}
+
+func testPublishToClientDowngradeQos(t *testing.T, maximum, subscription byte) {
+	t.Helper()
 	s := newServer()
-	s.Options.Capabilities.MaximumQos = 2
-
-	cl, r, w := newTestClient()
+	s.Options.Capabilities.MaximumQos = maximum
+	cl, r, _ := newTestClient()
+	defer cl.Stop(nil)
+	defer r.Close()
 	s.Clients.Add(cl)
-
 	_, ok := cl.State.Inflight.Get(1)
 	require.False(t, ok)
-	cl.State.packetID = 6 // just to match the same packet id (7) in the fixtures
+	cl.State.packetID = 6 // the fixture uses packet ID 7
+	fixture := packets.TPacketData[packets.Publish].Get(packets.TPublishQos1)
+	pk := *fixture.Packet
+	pk.FixedHeader.Qos = 2
+	_, err := s.publishToClient(cl, packets.Subscription{Filter: "a/b/c", Qos: subscription}, pk)
+	require.NoError(t, err)
 
-	go func() {
-		pkx := *packets.TPacketData[packets.Publish].Get(packets.TPublishQos1).Packet
-		pkx.FixedHeader.Qos = 2
-		_, _ = s.publishToClient(cl, packets.Subscription{Filter: "a/b/c", Qos: 1}, pkx)
-		time.Sleep(time.Microsecond * 100)
-		_ = w.Close()
-	}()
-
-	receiverBuf := make(chan []byte)
-	go func() {
-		buf, err := io.ReadAll(r)
-		require.NoError(t, err)
-		receiverBuf <- buf
-	}()
-
-	require.Equal(t, packets.TPacketData[packets.Publish].Get(packets.TPublishQos1).RawBytes, <-receiverBuf)
+	// The write loop runs asynchronously. Wait for the complete packet
+	// instead of closing the pipe while the writer may still be queued.
+	require.NoError(t, r.SetReadDeadline(time.Now().Add(2*time.Second)))
+	got := make([]byte, len(fixture.RawBytes))
+	_, err = io.ReadFull(r, got)
+	require.NoError(t, err)
+	require.Equal(t, fixture.RawBytes, got)
 }
 
 func TestPublishToClientExceedClientWritesPending(t *testing.T) {

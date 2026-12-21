@@ -29,6 +29,13 @@ type registryVerification struct {
 // OrderedReady StatefulSet can bootstrap its first voter before starting the rest.
 // The caller's deadline is respected, with an upper bound of readinessTimeout.
 func (c *Cluster) CheckReady(ctx context.Context) error {
+	if err := c.checkRegistryReady(ctx); err != nil {
+		return err
+	}
+	return c.checkNamespaces()
+}
+
+func (c *Cluster) checkRegistryReady(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, readinessTimeout)
 	defer cancel()
 	if err := ctx.Err(); err != nil {

@@ -12,8 +12,8 @@ spec:
 {{- end }}
 {{- if .Values.networkPolicy.enabled }}
 ---
-# Peer links and raft are unauthenticated and unencrypted, so only other nodes of this
-# cluster may reach them. MQTT is open to everyone; the admin port to adminFrom.
+# Restrict the peer ports to this release. Namespaced clusters also use mutual
+# TLS on these links. The admin port is restricted to adminFrom and members.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
