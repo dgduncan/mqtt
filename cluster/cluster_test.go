@@ -191,6 +191,8 @@ type client struct {
 
 // connectOptions configures a test client's connection.
 type connectOptions struct {
+	password   string
+	user       string
 	persistent bool   // resume any existing session, rather than starting clean
 	expiry     uint32 // session expiry interval in seconds
 	will       *packets.ConnectParams
@@ -219,6 +221,10 @@ func dial(t *testing.T, n *node, id string, o connectOptions) (*client, packets.
 	conn, srv := net.Pipe()
 	go func() { _ = n.server.EstablishConnection("test", srv) }()
 
+	return connectWire(t, n, conn, id, o)
+}
+
+func connectWire(t *testing.T, n *node, conn net.Conn, id string, o connectOptions) (*client, packets.Packet, error) {
 	pk := packets.Packet{
 		FixedHeader:     packets.FixedHeader{Type: packets.Connect},
 		ProtocolVersion: 5,
@@ -228,6 +234,15 @@ func dial(t *testing.T, n *node, id string, o connectOptions) (*client, packets.
 			Keepalive:        30,
 			ClientIdentifier: id,
 		},
+	}
+	if o.user != "" {
+		pk.Connect.UsernameFlag = true
+		pk.Connect.Username = []byte(o.user)
+		pk.Connect.PasswordFlag = true
+		if o.password == "" {
+			o.password = "secret-" + o.user
+		}
+		pk.Connect.Password = []byte(o.password)
 	}
 	if o.expiry > 0 {
 		pk.Properties.SessionExpiryInterval = o.expiry
@@ -243,14 +258,22 @@ func dial(t *testing.T, n *node, id string, o connectOptions) (*client, packets.
 	}
 
 	c := &client{t: t, conn: conn, r: bufio.NewReader(conn)}
-	n.addClient(c)
+	if n != nil {
+		n.addClient(c)
+	} else {
+		t.Cleanup(func() { _ = conn.Close() })
+	}
 
 	var buf bytes.Buffer
 	if err := pk.ConnectEncode(&buf); err != nil {
 		return nil, pk, err
 	}
 
-	_ = conn.SetDeadline(time.Now().Add(waitFor * 2))
+	timeout := waitFor * 2
+	if n == nil {
+		timeout = 30 * time.Second
+	}
+	_ = conn.SetDeadline(time.Now().Add(timeout))
 	if _, err := conn.Write(buf.Bytes()); err != nil {
 		return nil, pk, err
 	}
@@ -314,6 +337,8 @@ func (c *client) read(d time.Duration) (packets.Packet, bool) {
 		err = pk.UnsubackDecode(body)
 	case packets.Puback:
 		err = pk.PubackDecode(body)
+	case packets.Pubrec:
+		err = pk.PubrecDecode(body)
 	case packets.Disconnect:
 		err = pk.DisconnectDecode(body)
 	}

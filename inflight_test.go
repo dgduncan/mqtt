@@ -345,3 +345,19 @@ func BenchmarkInflightNextImmediate(b *testing.B) {
 		_, _ = i.NextImmediate()
 	}
 }
+
+func TestInflightOrderAcrossSessionRestore(t *testing.T) {
+	i := NewInflights()
+	for _, id := range []uint16{65534, 65535, 1, 2} {
+		i.SetPending(packets.Packet{PacketID: id, Created: 65535})
+	}
+	i.Set(packets.Packet{PacketID: 65535, Created: 65535})
+	i.Set(packets.Packet{PacketID: 3, Created: 65536})
+	for _, q := range []*Inflight{i, i.Clone()} {
+		var ids []uint16
+		for _, pk := range q.GetAll(false) {
+			ids = append(ids, pk.PacketID)
+		}
+		require.Equal(t, []uint16{65534, 65535, 1, 2, 3}, ids)
+	}
+}

@@ -14,11 +14,14 @@ import (
 	"github.com/hashicorp/raft"
 
 	mqtt "github.com/dgduncan/mqtt/v3"
+	"github.com/dgduncan/mqtt/v3/hooks/storage"
 	"github.com/dgduncan/mqtt/v3/packets"
 )
 
 // session is a client session owned by this node, under a registry claim.
 type session struct {
+	persistMu   sync.Mutex
+	metadata    *storage.Client
 	client      *mqtt.Client
 	epoch       atomic.Uint64 // zero until the claim is committed
 	settled     chan struct{} // closed once the claim has been committed, or has failed
@@ -181,7 +184,7 @@ func (c *Cluster) OnSessionAdmit(cl *mqtt.Client, pk packets.Packet) error {
 		return nil
 	}
 
-	if c.draining.Load() {
+	if c.draining.Load() || c.localDrain.Load() {
 		c.metrics.connectionsRefused.Add(1)
 		return packets.ErrUseAnotherServer
 	}
@@ -203,6 +206,10 @@ func (c *Cluster) OnSessionAdmit(cl *mqtt.Client, pk packets.Packet) error {
 	res, err := c.claim(ctx, cl.ID)
 	if err != nil {
 		abort()
+		if errors.Is(err, ErrNamespaceQuota) {
+			c.metrics.connectionsRefused.Add(1)
+			return packets.ErrQuotaExceeded
+		}
 		c.metrics.claimFailures.Add(1)
 		c.metrics.connectionsRefused.Add(1)
 		c.log.Warn("refused connection: failed to claim session", "client", cl.ID, "error", err)
@@ -317,6 +324,26 @@ func (c *Cluster) takeoverFrom(cl *mqtt.Client, e *session, res claimResult, cle
 		c.log.Warn("refused connection: session claimed again while waiting", "client", cl.ID, "error", err)
 		return packets.ErrServerUnavailable
 	}
+	// The previous owner has been fenced. Recover its exact checkpoint if
+	// it died before handing over the live session.
+	if !clean && c.opts.StateStore != nil {
+		if _, ok := c.server.Clients.Get(cl.ID); !ok {
+			ctx, cancel := context.WithTimeout(context.Background(), c.opts.WriteTimeout)
+			defer cancel()
+			cp, err := c.readCheckpoint(ctx, cl.ID, res.Prev)
+			if err != nil {
+				abort()
+				return packets.ErrServerUnavailable
+			}
+			if cp != nil {
+				st := cp.State
+				if _, err := c.server.RestoreSession(st.Client, st.Subscriptions, st.Inflight); err != nil {
+					abort()
+					return packets.ErrServerUnavailable
+				}
+			}
+		}
+	}
 	return nil
 }
 
@@ -329,6 +356,7 @@ func (c *Cluster) OnSessionEstablished(cl *mqtt.Client, pk packets.Packet) {
 	}
 
 	if e := c.sessions.forClient(cl); e != nil {
+		c.checkpoint(cl, true)
 		e.markReady()
 		return
 	}
@@ -341,8 +369,17 @@ func (c *Cluster) OnSessionEstablished(cl *mqtt.Client, pk packets.Packet) {
 
 // OnDisconnect releases the claim on a session which has ended.
 func (c *Cluster) OnDisconnect(cl *mqtt.Client, err error, expire bool) {
-	if expire && !cl.IsTakenOver() {
+	if cl.IsTakenOver() {
+		return
+	}
+	if expire {
 		c.endSession(cl)
+	} else if c.namespace != nil {
+		c.checkpoint(cl, true)
+		if e := c.sessions.forClient(cl); e != nil {
+			e.markReady()
+			go c.offline(cl.ID, e.epoch.Load())
+		}
 	}
 }
 
@@ -360,6 +397,7 @@ func (c *Cluster) endSession(cl *mqtt.Client) {
 
 	e.markReady()
 	if epoch := e.epoch.Load(); epoch > 0 {
+		c.removeCheckpoint(cl.ID, epoch)
 		go c.release(cl.ID, epoch) // returns when the cluster stops
 	}
 }
@@ -386,6 +424,7 @@ func (c *Cluster) handleTakeover(id string, epoch uint64, clean bool) (*sessionS
 		c.sessions.remove(id, e)
 	}
 
+	will, delayed := c.server.DelayedWill(id)
 	cl, subs, inflight, ok := c.server.ExtractSession(id)
 	if !ok {
 		return nil, errNotHeld
@@ -396,7 +435,14 @@ func (c *Cluster) handleTakeover(id string, epoch uint64, clean bool) (*sessionS
 	}
 
 	c.log.Debug("session handed over", "client", id, "epoch", epoch)
-	return &sessionState{Client: cl, Subscriptions: subs, Inflight: inflight}, nil
+	state := &sessionState{Client: cl, Subscriptions: subs, Inflight: inflight}
+	if c.namespace != nil {
+		state.Scope = &c.scope
+		if delayed {
+			state.DelayedWill = &will
+		}
+	}
+	return state, nil
 }
 
 // onClaim is called by the registry when any claim is applied. If another node has
@@ -477,7 +523,7 @@ func (c *Cluster) sweepSuperseded() {
 	c.sessions.mu.Unlock()
 
 	for _, id := range ids {
-		if o, ok := c.registry.owner(id); ok && o.Node != c.opts.NodeName {
+		if o, ok := c.sessionRegistry().owner(id); ok && o.Node != c.opts.NodeName {
 			c.onClaim(id, o, owner{Node: c.opts.NodeName})
 		}
 	}
@@ -496,7 +542,7 @@ func (c *Cluster) dropOrphan(id string) {
 		return // admitted again here meanwhile
 	}
 
-	if o, ok := c.registry.owner(id); ok && o.Node != c.opts.NodeName {
+	if o, ok := c.sessionRegistry().owner(id); ok && o.Node != c.opts.NodeName {
 		if _, _, _, ok := c.server.ExtractSession(id); ok {
 			c.metrics.sessionsSuperseded.Add(1)
 			c.log.Warn("dropped orphaned session claimed by another node", "client", id, "owner", o.Node)
@@ -513,7 +559,7 @@ func (c *Cluster) reconcileSessions() {
 			continue
 		}
 
-		o, ok := c.registry.owner(cl.ID)
+		o, ok := c.sessionRegistry().owner(cl.ID)
 		if !ok || o.Node == c.opts.NodeName {
 			continue
 		}
@@ -576,16 +622,20 @@ func (c *Cluster) fenceLoop() {
 
 		if time.Since(c.lastContact()) <= c.opts.LeaseTimeout {
 			if i%10 == 0 && c.inContact() {
-				c.reconcileSessions()
+				for _, v := range c.partitions() {
+					v.reconcileSessions()
+				}
 			}
 			continue
 		}
 
 		n := 0
-		for _, cl := range c.server.Clients.GetAll() {
-			if !cl.Net.Inline && !cl.Closed() {
-				c.relocate(cl)
-				n++
+		for _, v := range c.partitions() {
+			for _, cl := range v.server.Clients.GetAll() {
+				if !cl.Net.Inline && !cl.Closed() {
+					c.relocate(cl)
+					n++
+				}
 			}
 		}
 		c.metrics.clientsFenced.Add(int64(n))
@@ -607,6 +657,8 @@ func (c *Cluster) reconcileLoop() {
 			return
 		case <-t.C:
 			c.reconcileRaft()
+			c.syncNamespaces()
+			c.recoverDeparted()
 		}
 	}
 }

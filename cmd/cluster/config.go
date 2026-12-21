@@ -22,7 +22,12 @@ import (
 // config is the configuration of a cluster node. Every setting can be given as a flag, or
 // as the environment variable named in its usage, so that one image runs anywhere.
 type config struct {
-	NodeName string
+	NamespaceFile string
+	PeerTLSDir    string
+	DataDir       string
+	ValkeyURL     string
+	StatePrefix   string
+	NodeName      string
 
 	MQTTAddr    string // plain tcp listener, empty to disable
 	TLSAddr     string // tls listener, used if TLSCertFile and TLSKeyFile are set
@@ -95,6 +100,11 @@ func parseConfig(args []string, getenv func(string) string) (*config, error) {
 	fs.DurationVar(&c.LeaseTimeout, "lease", env.duration("MQTT_LEASE_TIMEOUT", 0), "registry lease timeout (default 10s) [MQTT_LEASE_TIMEOUT]")
 	fs.DurationVar(&c.ClaimTimeout, "claim", env.duration("MQTT_CLAIM_TIMEOUT", 0), "session claim timeout (default 5s) [MQTT_CLAIM_TIMEOUT]")
 
+	fs.StringVar(&c.NamespaceFile, "namespace-file", env.str("MQTT_NAMESPACE_FILE", ""), "tenant credentials, generations and ACLs in JSON")
+	fs.StringVar(&c.PeerTLSDir, "peer-tls-dir", env.str("MQTT_PEER_TLS_DIR", ""), "directory containing ca.crt, tls.crt and tls.key for cluster mutual TLS")
+	fs.StringVar(&c.DataDir, "data-dir", env.str("MQTT_DATA_DIR", ""), "private durable Raft directory for this voter")
+	c.ValkeyURL = getenv("MQTT_VALKEY_URL")
+	fs.StringVar(&c.StatePrefix, "state-prefix", env.str("MQTT_STATE_PREFIX", ""), "unique prefix for shared namespace state")
 	fs.StringVar(&c.AuthFile, "auth-file", env.str("MQTT_AUTH_FILE", ""), "auth ledger file, yaml or json [MQTT_AUTH_FILE]")
 	fs.BoolVar(&c.AllowAll, "allow-all", env.bool("MQTT_ALLOW_ALL", false), "allow every client without an auth file [MQTT_ALLOW_ALL]")
 
@@ -146,7 +156,13 @@ func (c *config) validate() error {
 	switch {
 	case c.NodeName == "":
 		return errors.New("a node name (MQTT_NODE_NAME) is required")
-	case c.AuthFile == "" && !c.AllowAll:
+	case c.NamespaceFile != "" && (c.AuthFile != "" || c.AllowAll):
+		return errors.New("namespace credentials cannot be combined with legacy authentication")
+	case c.NamespaceFile != "" && (c.PeerTLSDir == "" || len(c.GossipKey) == 0):
+		return errors.New("namespace mode requires MQTT_PEER_TLS_DIR and an encrypted gossip key")
+	case c.ValkeyURL != "" && (c.NamespaceFile == "" || c.StatePrefix == "" || c.DataDir == ""):
+		return errors.New("Valkey requires namespaces, a unique MQTT_STATE_PREFIX and durable MQTT_DATA_DIR")
+	case c.NamespaceFile == "" && c.AuthFile == "" && !c.AllowAll:
 		return errNoAuth
 	case (c.TLSCertFile == "") != (c.TLSKeyFile == ""):
 		return errTLSPair

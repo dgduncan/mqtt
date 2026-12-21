@@ -33,6 +33,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -75,6 +76,14 @@ var (
 
 // Options contains the configuration for a cluster node.
 type Options struct {
+	// PeerTLS configures mutual TLS for forwarded packets, RPCs and Raft.
+	// Use a dedicated cluster CA. Gossip uses Memberlist.SecretKey.
+	PeerTLS *tls.Config
+
+	// StateStore checkpoints namespaced sessions and retained state in a shared
+	// Redis/Valkey database. The caller owns the connection pool.
+	StateStore *StateStore
+
 	// NodeName uniquely identifies this node in the cluster. Required.
 	NodeName string
 
@@ -112,6 +121,9 @@ type Options struct {
 	// it's full, forwarded qos 0 publishes are dropped, and qos 1 and 2 publishes wait for
 	// room, for up to WriteTimeout. Defaults to 8192.
 	PeerQueueSize int
+
+	// PeerQueueBytes caps encoded bytes per peer in namespace mode (64 MiB by default).
+	PeerQueueBytes int
 
 	// DialTimeout and WriteTimeout bound connecting to and writing to a peer link.
 	DialTimeout  time.Duration
@@ -154,6 +166,9 @@ type Options struct {
 }
 
 func (o *Options) ensureDefaults() {
+	if o.PeerQueueBytes <= 0 {
+		o.PeerQueueBytes = 64 << 20
+	}
 	if o.ForwardAddr == "" {
 		o.ForwardAddr = defaultForwardAddr
 	}
@@ -203,21 +218,38 @@ type Cluster struct {
 
 	remote *remoteRoutes
 
+	registry    *registry
+	sessions    *sessions
+	retainMu    sync.Mutex
+	retained    map[string]retainEntry
+	retainClock atomic.Int64
+	namespace   *mqtt.Namespace
+	attached    atomic.Bool
+	localDrain  atomic.Bool // refuse this namespace on this member only
+	ready       atomic.Bool
+	storeFailed atomic.Bool
+	recovered   atomic.Bool
+	scope       mqtt.NamespaceScope
+	*clusterCore
+}
+
+// clusterCore is allocated once per member. Every namespace shares the
+// transport, membership, registry log, timers and flow control.
+type clusterCore struct {
+	root    *Cluster
+	tenants *tenantFSM
+	viewsMu sync.RWMutex
+	views   map[mqtt.NamespaceScope]*Cluster
 	peersMu sync.RWMutex
 	peers   map[string]*peer
 
-	membersMu sync.Mutex
-	members   map[string]member // gossip members, including this node
+	missingSince map[string]time.Time // owned by the reconciliation loop
+	membersMu    sync.Mutex
+	members      map[string]member // gossip members, including this node
 
 	inboundMu sync.Mutex
 	inbound   map[string]net.Conn
 
-	retainMu    sync.Mutex // guards retained, and orders changes to the retained messages
-	retained    map[string]retainEntry
-	retainClock atomic.Int64
-
-	registry       *registry
-	sessions       *sessions
 	raft           *raft.Raft
 	leaderLease    time.Duration // how long a leader cut off from a quorum may keep leading
 	stream         *raftStream
@@ -248,20 +280,30 @@ func New(server *mqtt.Server, opts Options) (*Cluster, error) {
 		return nil, ErrNodeNameRequired
 	}
 
+	if opts.StateStore != nil && !server.Namespaced() {
+		return nil, mqtt.ErrNamespaceRequired
+	}
 	opts.ensureDefaults()
 	c := &Cluster{
-		opts:     opts,
-		server:   server,
-		log:      server.Log.With("node", opts.NodeName),
-		local:    localRoutes{},
-		remote:   newRemoteRoutes(),
-		peers:    map[string]*peer{},
-		members:  map[string]member{},
-		inbound:  map[string]net.Conn{},
+		opts:   opts,
+		server: server,
+		log:    server.Log.With("node", opts.NodeName),
+		local:  localRoutes{},
+		remote: newRemoteRoutes(),
+		clusterCore: &clusterCore{
+			peers:   map[string]*peer{},
+			members: map[string]member{},
+			inbound: map[string]net.Conn{},
+			done:    make(chan struct{}),
+		},
 		retained: map[string]retainEntry{},
 		registry: newRegistry(),
 		sessions: &sessions{m: map[string]*session{}},
-		done:     make(chan struct{}),
+	}
+	c.root = c
+	if server.Namespaced() {
+		c.views = make(map[mqtt.NamespaceScope]*Cluster)
+		c.tenants = newTenantFSM(c)
 	}
 	c.registry.onClaim = c.onClaim
 	c.registry.onRestore = c.sweepSuperseded
@@ -275,6 +317,9 @@ func (c *Cluster) ID() string {
 
 // Provides indicates which hook methods this hook provides.
 func (c *Cluster) Provides(b byte) bool {
+	if c.namespace != nil && c.opts.StateStore != nil && (b == mqtt.OnQosPublish || b == mqtt.OnQosComplete || b == mqtt.OnQosDropped) {
+		return true
+	}
 	return bytes.Contains([]byte{
 		mqtt.OnSessionAdmit,
 		mqtt.OnPacketRead,
@@ -291,6 +336,7 @@ func (c *Cluster) Provides(b byte) bool {
 
 // Init initializes the hook. The hook is configured by New, so config is ignored.
 func (c *Cluster) Init(config any) error {
+	c.attached.Store(true)
 	return nil
 }
 
@@ -302,6 +348,9 @@ func (c *Cluster) Name() string {
 // Start listens for peer links, starts the session registry, and joins the cluster.
 // Clients are refused until the node is in contact with a registry quorum.
 func (c *Cluster) Start() error {
+	if c.tenants != nil && (!c.attached.Load() || c.namespace != nil) {
+		return mqtt.ErrNamespaceHooks
+	}
 	if !c.started.CompareAndSwap(false, true) {
 		return ErrAlreadyStarted
 	}
@@ -316,18 +365,15 @@ func (c *Cluster) Start() error {
 	return nil
 }
 
-func (c *Cluster) start() error {
-	ln, err := net.Listen("tcp", c.opts.ForwardAddr)
+func (c *Cluster) startServices() error {
+	ln, err := c.opts.listen(c.opts.ForwardAddr)
 	if err != nil {
 		return fmt.Errorf("cluster listen: %w", err)
 	}
 	c.ln = ln
 	c.forwardPort = ln.Addr().(*net.TCPAddr).Port
 
-	c.wg.Add(1)
-	go c.acceptLoop()
-
-	raftLn, err := net.Listen("tcp", c.opts.RaftAddr)
+	raftLn, err := c.opts.listen(c.opts.RaftAddr)
 	if err != nil {
 		return fmt.Errorf("cluster raft listen: %w", err)
 	}
@@ -339,6 +385,10 @@ func (c *Cluster) start() error {
 		mc = memberlist.DefaultLANConfig()
 	}
 
+	if c.tenants != nil {
+		mc.Label = "mqtt-ns-v1/" + mc.Label
+		mc.SkipInboundLabelCheck = false
+	}
 	mc.Name = c.opts.NodeName
 	if mc.DeadNodeReclaimTime == 0 {
 		mc.DeadNodeReclaimTime = deadNodeReclaimTime
@@ -370,16 +420,23 @@ func (c *Cluster) start() error {
 		return err
 	}
 
-	c.wg.Add(3)
+	c.wg.Add(4)
+	go c.acceptLoop()
 	go c.reconcileLoop()
 	go c.fenceLoop()
 	go c.tombstoneLoop()
+	return nil
+}
 
+func (c *Cluster) start() error {
+	if err := c.startServices(); err != nil {
+		return err
+	}
 	if len(c.opts.Seeds) == 0 {
 		return c.bootstrap()
 	}
 
-	if _, err := ml.Join(c.opts.Seeds); err != nil {
+	if _, err := c.ml.Join(c.opts.Seeds); err != nil {
 		if !c.opts.Bootstrap {
 			return fmt.Errorf("%w: %w", ErrJoinFailed, err)
 		}
@@ -387,6 +444,19 @@ func (c *Cluster) start() error {
 		return c.bootstrap()
 	}
 
+	if c.opts.Bootstrap && c.opts.RaftLogStore != nil && c.raft.LastIndex() == 0 {
+		// A parallel StatefulSet can discover all pods before any has a
+		// registry. Only the designated first voter may bootstrap this case.
+		fresh, err := c.freshGroup()
+		if err != nil {
+			return err
+		}
+		if fresh {
+			if err := c.bootstrap(); err != nil {
+				return err
+			}
+		}
+	}
 	c.wg.Add(1)
 	go c.rejoinLoop()
 	return nil
@@ -419,6 +489,31 @@ func (c *Cluster) rejoinLoop() {
 	}
 }
 
+// freshGroup requires live confirmation from every discovered peer. A
+// missing reply is never permission to replace a registry.
+func (c *Cluster) freshGroup() (bool, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), c.opts.ClaimTimeout)
+	defer cancel()
+	checked := false
+	for name, m := range c.memberSnapshot() {
+		if name == c.Name() {
+			continue
+		}
+		if !m.ok {
+			return false, ErrMalformedFrame
+		}
+		b, err := c.call(ctx, net.JoinHostPort(m.addr, itoa(m.meta.Forward)), frameFresh, []byte{c.protocol()})
+		if err != nil {
+			return false, fmt.Errorf("checking registry of %s: %w", name, err)
+		}
+		if len(b) != 1 || b[0] != 1 {
+			return false, nil
+		}
+		checked = true
+	}
+	return checked, nil
+}
+
 // bootstrap makes this node the only voter of a new registry.
 func (c *Cluster) bootstrap() error {
 	err := c.raft.BootstrapCluster(raft.Configuration{Servers: []raft.Server{{
@@ -444,6 +539,7 @@ func (c *Cluster) startRaft() error {
 
 	c.stream = &raftStream{
 		Listener:  c.raftLn,
+		tlsConfig: c.opts.PeerTLS,
 		advertise: &net.TCPAddr{IP: c.ml.LocalNode().Addr, Port: c.raftPort},
 	}
 	transport := raft.NewNetworkTransportWithConfig(&raft.NetworkTransportConfig{
@@ -463,7 +559,11 @@ func (c *Cluster) startRaft() error {
 		snaps = raft.NewInmemSnapshotStore()
 	}
 
-	r, err := raft.NewRaft(rc, c.registry, logs, stable, snaps, transport)
+	var machine raft.FSM = c.registry
+	if c.tenants != nil {
+		machine = c.tenants
+	}
+	r, err := raft.NewRaft(rc, machine, logs, stable, snaps, transport)
 	if err != nil {
 		_ = transport.Close()
 		return fmt.Errorf("cluster raft: %w", err)
@@ -475,6 +575,9 @@ func (c *Cluster) startRaft() error {
 // Stop leaves the cluster and closes all peer links. It is called automatically when
 // the server is closed.
 func (c *Cluster) Stop() error {
+	if c.namespace != nil {
+		return nil
+	}
 	if !c.started.Load() {
 		return nil
 	}
@@ -591,6 +694,7 @@ func (c *Cluster) Members() []string {
 
 // OnSubscribed announces any filters which have gained their first local subscriber.
 func (c *Cluster) OnSubscribed(cl *mqtt.Client, pk packets.Packet, reasonCodes []byte) {
+	defer c.checkpoint(cl, false)
 	for i, sub := range pk.Filters {
 		if i < len(reasonCodes) && reasonCodes[i] >= packets.ErrUnspecifiedError.Code {
 			continue // the subscription was refused
@@ -601,6 +705,7 @@ func (c *Cluster) OnSubscribed(cl *mqtt.Client, pk packets.Packet, reasonCodes [
 
 // OnUnsubscribed withdraws any filters which have lost their last local subscriber.
 func (c *Cluster) OnUnsubscribed(cl *mqtt.Client, pk packets.Packet) {
+	defer c.checkpoint(cl, false)
 	for _, sub := range pk.Filters {
 		c.removeLocalRoute(sub.Filter, subscriberKey(cl, sub))
 	}
@@ -613,6 +718,7 @@ func (c *Cluster) OnPublished(cl *mqtt.Client, pk packets.Packet) {
 
 // OnWillSent forwards a will message, which is published without OnPublished.
 func (c *Cluster) OnWillSent(cl *mqtt.Client, pk packets.Packet) {
+	c.checkpoint(cl, false)
 	c.forward(pk)
 }
 
@@ -634,7 +740,7 @@ func (c *Cluster) addLocalRoute(filter, key string) {
 	c.localMu.Lock()
 	defer c.localMu.Unlock()
 	if c.local.add(filter, key) {
-		c.broadcastRoute(encodeFrame(frameRouteAdd, []byte(filter)))
+		c.broadcastRoute(c.wrapFrame(encodeFrame(frameRouteAdd, []byte(filter))))
 	}
 }
 
@@ -644,7 +750,7 @@ func (c *Cluster) removeLocalRoute(filter, key string) {
 	c.localMu.Lock()
 	defer c.localMu.Unlock()
 	if c.local.remove(filter, key) {
-		c.broadcastRoute(encodeFrame(frameRouteDelete, []byte(filter)))
+		c.broadcastRoute(c.wrapFrame(encodeFrame(frameRouteDelete, []byte(filter))))
 	}
 }
 
@@ -667,7 +773,7 @@ func (c *Cluster) broadcastRoute(frame []byte) {
 func (c *Cluster) routeSnapshot() []byte {
 	c.localMu.Lock()
 	defer c.localMu.Unlock()
-	return encodeFrame(frameRoutes, appendStrings(nil, c.local.filters()))
+	return c.wrapFrame(encodeFrame(frameRoutes, appendStrings(nil, c.local.filters())))
 }
 
 // forward sends a publish packet to each other node with matching subscribers.
@@ -728,7 +834,7 @@ func (c *Cluster) forward(pk packets.Packet) {
 	c.peersMu.RUnlock() // not held while waiting for a queue, which would hold up peers joining and leaving
 
 	for _, s := range sends {
-		if s.peer != nil && c.sendPublish(s.peer, pk.FixedHeader.Qos, s.frame) {
+		if s.peer != nil && c.sendPublish(s.peer, pk.FixedHeader.Qos, c.wrapFrame(s.frame)) {
 			c.metrics.publishesForwarded.Add(1)
 			c.metrics.bytesForwarded.Add(int64(len(s.frame)))
 			continue
@@ -801,13 +907,19 @@ func (c *Cluster) serveInbound(conn net.Conn) {
 		return
 	}
 
-	if t != frameHello {
-		_ = conn.SetReadDeadline(time.Time{})
-		c.serveRequest(conn, t, body)
+	_ = conn.SetReadDeadline(time.Time{})
+	if t != frameHello && t != frameTenantHello {
+		c.incomingRequest(conn, t, body)
 		return
 	}
-	_ = conn.SetReadDeadline(time.Time{})
-
+	if c.tenants != nil {
+		if t != frameTenantHello || len(body) < 2 || body[0] != tenantProtocol {
+			return
+		}
+		body = body[1:]
+	} else if t != frameHello {
+		return
+	}
 	node := string(body)
 	if node == c.opts.NodeName || node == "" {
 		return
@@ -823,34 +935,8 @@ func (c *Cluster) serveInbound(conn net.Conn) {
 			return
 		}
 
-		switch t {
-		case frameRoutes:
-			filters, _, err := readStrings(body)
-			if err != nil {
-				c.log.Warn("malformed cluster routes", "peer", node, "error", err)
-				return
-			}
-			c.remote.set(node, gen, filters)
-		case frameRouteAdd:
-			c.remote.add(node, gen, string(body))
-		case frameRouteDelete:
-			c.remote.delete(node, gen, string(body))
-		case framePublish:
-			pk, shared, err := decodePublish(body)
-			if err != nil {
-				c.log.Warn("malformed cluster publish", "peer", node, "error", err)
-				return
-			}
-			c.deliver(pk, shared)
-		case frameRetained:
-			v, deleted, pk, err := decodeRetained(body)
-			if err != nil {
-				c.log.Warn("malformed cluster retained message", "peer", node, "error", err)
-				return
-			}
-			c.applyRetained(v, deleted, pk)
-		default:
-			c.log.Warn("unknown cluster frame", "peer", node, "type", t)
+		if err := c.receivePeer(node, gen, t, body); err != nil {
+			c.log.Warn("rejected peer frame", "peer", node, "error", err)
 			return
 		}
 	}
@@ -880,7 +966,9 @@ func (c *Cluster) registerInbound(node string, conn net.Conn) uint64 {
 		_ = prev.Close()
 	}
 	c.inbound[node] = conn
-	return c.remote.attach(node)
+	gen := c.remote.attach(node)
+	c.attachRoutes(node, gen)
+	return gen
 }
 
 // unregisterInbound forgets a node's inbound link, if it is still the current one.
@@ -898,7 +986,7 @@ func (c *Cluster) nodeJoined(n *memberlist.Node) {
 		return
 	}
 
-	m, ok := decodeMeta(n.Meta)
+	m, ok := c.compatibleMeta(n.Meta)
 	if !ok {
 		c.log.Warn("cluster node has invalid metadata", "peer", n.Name, "meta", string(n.Meta))
 		return
@@ -940,6 +1028,11 @@ func (c *Cluster) nodeLeft(n *memberlist.Node) {
 
 	c.inboundMu.Lock()
 	c.remote.purge(n.Name)
+	if c.tenants != nil {
+		for _, v := range c.partitions() {
+			v.remote.purge(n.Name)
+		}
+	}
 	if conn, ok := c.inbound[n.Name]; ok {
 		_ = conn.Close()
 		delete(c.inbound, n.Name)
@@ -951,9 +1044,10 @@ func (c *Cluster) nodeLeft(n *memberlist.Node) {
 
 // meta is the gossip metadata a node advertises to other nodes.
 type meta struct {
-	Forward  int  `json:"forward"`            // peer link port
-	Raft     int  `json:"raft"`               // raft port
-	Draining bool `json:"draining,omitempty"` // the node is draining
+	Protocol uint8 `json:"protocol,omitempty"`
+	Forward  int   `json:"forward"`            // peer link port
+	Raft     int   `json:"raft"`               // raft port
+	Draining bool  `json:"draining,omitempty"` // the node is draining
 }
 
 func decodeMeta(b []byte) (meta, bool) {
@@ -974,7 +1068,7 @@ type delegate struct {
 }
 
 func (d *delegate) NodeMeta(limit int) []byte {
-	b, _ := json.Marshal(meta{Forward: d.c.forwardPort, Raft: d.c.raftPort, Draining: d.c.draining.Load()})
+	b, _ := json.Marshal(meta{Protocol: d.c.protocol(), Forward: d.c.forwardPort, Raft: d.c.raftPort, Draining: d.c.draining.Load()})
 	return b
 }
 
@@ -1003,7 +1097,7 @@ type member struct {
 }
 
 func (c *Cluster) setMember(n *memberlist.Node) {
-	m, ok := decodeMeta(n.Meta)
+	m, ok := c.compatibleMeta(n.Meta)
 	c.membersMu.Lock()
 	defer c.membersMu.Unlock()
 	c.members[n.Name] = member{addr: n.Addr.String(), meta: m, ok: ok}

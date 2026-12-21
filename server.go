@@ -96,6 +96,10 @@ type Compatibilities struct {
 
 // Options contains configurable options for the server.
 type Options struct {
+	// AuthenticateNamespace opts into native multi-tenancy. Set it before
+	// New. In this mode only explicitly registered namespaces may admit clients.
+	AuthenticateNamespace NamespaceAuthenticator `yaml:"-" json:"-"`
+
 	// Listeners specifies any listeners which should be dynamically added on serve. Used when setting listeners by config.
 	Listeners []listeners.Config `yaml:"listeners" json:"listeners"`
 
@@ -135,6 +139,8 @@ type Options struct {
 // Server is an MQTT broker server. It should be created with server.New()
 // in order to ensure all the internal fields are correctly populated.
 type Server struct {
+	namespaces   *namespaceRegistry   // shared listener owner, nil in standalone mode
+	namespace    *Namespace           // set only on an internal namespace view
 	Options      *Options             // configurable server options
 	Listeners    *listeners.Listeners // listeners are network interfaces which listen for new connections
 	Clients      *Clients             // clients known to the broker
@@ -198,7 +204,14 @@ func New(opts *Options) *Server {
 		},
 	}
 
-	if s.Options.InlineClient {
+	if opts.AuthenticateNamespace != nil {
+		s.namespaces = &namespaceRegistry{
+			authenticate: opts.AuthenticateNamespace,
+			active:       make(map[string]*Namespace),
+			last:         make(map[string]uint64),
+			pending:      make(map[*Client]struct{}),
+		}
+	} else if s.Options.InlineClient {
 		s.inlineClient = s.NewClient(nil, LocalListener, InlineClientId, true)
 		s.Clients.Add(s.inlineClient)
 	}
@@ -248,6 +261,7 @@ func (s *Server) NewClient(c net.Conn, listener string, id string, inline bool) 
 		log:     s.Log,
 	})
 
+	cl.identity.Namespace = s.namespace
 	cl.ID = id
 	cl.Net.Listener = listener
 
@@ -264,6 +278,13 @@ func (s *Server) NewClient(c net.Conn, listener string, id string, inline bool) 
 // AddHook attaches a new Hook to the server. Ideally, this should be called
 // before the server is started with s.Serve().
 func (s *Server) AddHook(hook Hook, config any) error {
+	if s.namespaces != nil {
+		return s.attachCoordinator(hook, config)
+	}
+	return s.installHook(hook, config)
+}
+
+func (s *Server) installHook(hook Hook, config any) error {
 	nl := s.Log.With("hook", hook.ID())
 	hook.SetOpts(nl, &HookOptions{
 		Capabilities: s.Options.Capabilities,
@@ -385,13 +406,13 @@ func (s *Server) eventLoop() {
 		case <-s.loop.sysTopics.C:
 			s.publishSysTopics()
 		case <-s.loop.clientExpiry.C:
-			s.clearExpiredClients(time.Now().Unix())
+			s.maintain((*Server).clearExpiredClients)
 		case <-s.loop.retainedExpiry.C:
-			s.clearExpiredRetainedMessages(time.Now().Unix())
+			s.maintain((*Server).clearExpiredRetainedMessages)
 		case <-s.loop.willDelaySend.C:
-			s.sendDelayedLWT(time.Now().Unix())
+			s.maintain((*Server).sendDelayedLWT)
 		case <-s.loop.inflightExpiry.C:
-			s.clearExpiredInflights(time.Now().Unix())
+			s.maintain((*Server).clearExpiredInflights)
 		}
 	}
 }
@@ -405,10 +426,16 @@ func (s *Server) EstablishConnection(listener string, c net.Conn) error {
 // attachClient validates an incoming client connection and if viable, attaches the client
 // to the server, performs session housekeeping, and reads incoming packets.
 func (s *Server) attachClient(cl *Client, listener string) error {
+	if s.namespaces != nil {
+		if !s.track(cl) {
+			cl.Stop(nil)
+			return ErrNamespaceClosed
+		}
+		defer s.untrack(cl)
+	} else {
+		s.Listeners.ClientsWg.Add(1)
+	}
 	defer s.Listeners.ClientsWg.Done()
-	s.Listeners.ClientsWg.Add(1)
-
-	go cl.WriteLoop()
 	defer cl.Stop(nil)
 
 	pk, err := s.readConnectionPacket(cl)
@@ -435,13 +462,42 @@ func (s *Server) attachClient(cl *Client, listener string) error {
 		return code // [MQTT-3.2.2-7] [MQTT-3.1.4-6]
 	}
 
-	err = s.hooks.OnConnect(cl, pk)
+	if s.namespaces != nil {
+		view, reason := s.bindNamespace(cl, pk)
+		if reason != packets.CodeSuccess {
+			if err := s.SendConnack(cl, reason, false, nil); err != nil {
+				return err
+			}
+			return reason
+		}
+		return view.serveClient(cl, pk)
+	}
+	return s.serveClient(cl, pk)
+}
+
+// serveClient runs against a single session and topic index for the full
+// connection lifetime. Namespaced connections have already authenticated.
+func (s *Server) serveClient(cl *Client, pk packets.Packet) error {
+	if s.namespace != nil && pk.Connect.WillFlag && (!IsValidFilter(pk.Connect.WillTopic, true) ||
+		!s.checkACL(cl, pk.Connect.WillTopic, true)) {
+		reason := packets.ErrNotAuthorized
+		if pk.ProtocolVersion < 5 {
+			reason = packets.ErrBadUsernameOrPassword
+		}
+		if err := s.SendConnack(cl, reason, false, nil); err != nil {
+			return err
+		}
+		return reason
+	}
+
+	go cl.WriteLoop()
+	err := s.hooks.OnConnect(cl, pk)
 	if err != nil {
 		return err
 	}
 
 	cl.refreshDeadline(cl.State.Keepalive)
-	if !s.hooks.OnConnectAuthenticate(cl, pk) { // [MQTT-3.1.4-2]
+	if s.namespace == nil && !s.hooks.OnConnectAuthenticate(cl, pk) { // [MQTT-3.1.4-2]
 		err := s.SendConnack(cl, packets.ErrBadUsernameOrPassword, false, nil)
 		if err != nil {
 			return fmt.Errorf("invalid connection send ack: %w", err)
@@ -451,6 +507,9 @@ func (s *Server) attachClient(cl *Client, listener string) error {
 	}
 
 	if err := s.hooks.OnSessionAdmit(cl, pk); err != nil {
+		if s.namespace != nil && s.namespace.hook != nil && errors.Is(err, packets.ErrQuotaExceeded) {
+			s.namespace.hook.OnQuotaExceeded()
+		}
 		reason := packets.ErrServerUnavailable
 		var code packets.Code
 		if errors.As(err, &code) && code.Code >= packets.ErrUnspecifiedError.Code {
@@ -471,7 +530,18 @@ func (s *Server) attachClient(cl *Client, listener string) error {
 	sessionPresent := s.inheritClientSession(pk, cl)
 	s.Clients.Add(cl) // [MQTT-4.1.0-1]
 
-	err = s.SendConnack(cl, code, sessionPresent, nil) // [MQTT-3.1.4-5] [MQTT-3.2.0-1] [MQTT-3.2.0-2] &[MQTT-3.14.0-1]
+	// A disconnect before CONNACK or during replay must still settle the
+	// ownership claim, including its connection quota reservation.
+	established := false
+	if s.namespace != nil {
+		defer func() {
+			if !established {
+				cl.Stop(err)
+				s.finishSession(cl, err)
+			}
+		}()
+	}
+	err = s.SendConnack(cl, packets.CodeSuccess, sessionPresent, nil) // [MQTT-3.1.4-5] [MQTT-3.2.0-1] [MQTT-3.2.0-2] &[MQTT-3.14.0-1]
 	if err != nil {
 		return fmt.Errorf("ack connection packet: %w", err)
 	}
@@ -485,8 +555,12 @@ func (s *Server) attachClient(cl *Client, listener string) error {
 		}
 	}
 
+	if s.namespace != nil && s.namespace.hook != nil {
+		s.namespace.hook.OnConnection(true)
+		defer s.namespace.hook.OnConnection(false)
+	}
 	s.hooks.OnSessionEstablished(cl, pk)
-
+	established = true
 	err = cl.Read(s.receivePacket)
 	if err != nil {
 		if errors.Is(err, packets.ErrPacketTooLarge) && cl.Properties.ProtocolVersion == 5 {
@@ -502,18 +576,22 @@ func (s *Server) attachClient(cl *Client, listener string) error {
 	} else {
 		cl.Properties.Will = Will{} // [MQTT-3.14.4-3] [MQTT-3.1.2-10]
 	}
-	s.Log.Debug("client disconnected", "error", err, "client", cl.ID, "remote", cl.Net.Remote, "listener", listener)
+	s.Log.Debug("client disconnected", "error", err, "client", cl.ID, "remote", cl.Net.Remote, "listener", cl.Net.Listener)
 
+	s.finishSession(cl, err)
+	return err
+}
+
+func (s *Server) finishSession(cl *Client, err error) {
 	expire := (cl.Properties.ProtocolVersion == 5 && cl.Properties.Props.SessionExpiryInterval == 0) || (cl.Properties.ProtocolVersion < 5 && cl.Properties.Clean)
 	s.hooks.OnDisconnect(cl, err, expire)
 
 	if expire && !cl.IsTakenOver() {
 		cl.ClearInflights()
 		s.UnsubscribeClient(cl)
-		s.Clients.Delete(cl.ID) // [MQTT-4.1.0-2] ![MQTT-3.1.2-23]
+		s.Clients.deleteCurrent(cl) // [MQTT-4.1.0-2] ![MQTT-3.1.2-23]
 	}
 
-	return err
 }
 
 // readConnectionPacket reads the first incoming header for a connection, and if
@@ -771,6 +849,9 @@ func (s *Server) processPingreq(cl *Client, _ packets.Packet) error {
 // to any topic (including $SYS) and bypass ACL checks. The qos byte is used for limiting the
 // outbound qos (mqtt v5) rather than issuing to the broker (we assume qos 2 complete).
 func (s *Server) Publish(topic string, payload []byte, retain bool, qos byte) error {
+	if s.namespaces != nil {
+		return ErrNamespaceRequired
+	}
 	if !s.Options.InlineClient {
 		return ErrInlineClientNotEnabled
 	}
@@ -790,6 +871,9 @@ func (s *Server) Publish(topic string, payload []byte, retain bool, qos byte) er
 // Subscribe adds an inline subscription for the specified topic filter and subscription identifier
 // with the provided handler function.
 func (s *Server) Subscribe(filter string, subscriptionId int, handler InlineSubFn) error {
+	if s.namespaces != nil {
+		return ErrNamespaceRequired
+	}
 	if !s.Options.InlineClient {
 		return ErrInlineClientNotEnabled
 	}
@@ -832,6 +916,9 @@ func (s *Server) Subscribe(filter string, subscriptionId int, handler InlineSubF
 // It allows you to unsubscribe a specific subscription from the internal subscription
 // associated with the given topic filter.
 func (s *Server) Unsubscribe(filter string, subscriptionId int) error {
+	if s.namespaces != nil {
+		return ErrNamespaceRequired
+	}
 	if !s.Options.InlineClient {
 		return ErrInlineClientNotEnabled
 	}
@@ -859,6 +946,9 @@ func (s *Server) Unsubscribe(filter string, subscriptionId int) error {
 // InjectPacket injects a packet into the broker as if it were sent from the specified client.
 // InlineClients using this method can publish packets to any topic (including $SYS) and bypass ACL checks.
 func (s *Server) InjectPacket(cl *Client, pk packets.Packet) error {
+	if s.namespaces != nil || cl.identity.Namespace != s.namespace {
+		return ErrNamespaceRequired
+	}
 	pk.ProtocolVersion = cl.Properties.ProtocolVersion
 
 	err := s.processPacket(cl, pk)
@@ -874,8 +964,36 @@ func (s *Server) InjectPacket(cl *Client, pk packets.Packet) error {
 	return nil
 }
 
+// refusePublish acknowledges a refusal without accepting ownership of the
+// message. MQTT 3 has no negative PUBACK or PUBREC.
+func (s *Server) refusePublish(cl *Client, pk packets.Packet, reason packets.Code) error {
+	if pk.FixedHeader.Qos == 0 {
+		return nil
+	}
+	if cl.Properties.ProtocolVersion != 5 {
+		if reason == packets.ErrQuotaExceeded {
+			cl.Stop(reason)
+			return reason
+		}
+		return s.DisconnectClient(cl, reason)
+	}
+	typ := packets.Puback
+	if pk.FixedHeader.Qos == 2 {
+		typ = packets.Pubrec
+	}
+	return cl.WritePacket(s.buildAck(pk.PacketID, typ, 0, pk.Properties, reason))
+}
+
 // processPublish processes a Publish packet.
 func (s *Server) processPublish(cl *Client, pk packets.Packet) error {
+	// Check the resolved topic against the namespace policy, including when
+	// the publisher sent only an alias on this connection.
+	if s.namespace != nil && pk.Properties.TopicAliasFlag && pk.Properties.TopicAlias > 0 {
+		pk.TopicName = cl.State.TopicAliases.Inbound.Set(pk.Properties.TopicAlias, pk.TopicName)
+		if pk.TopicName == "" {
+			return packets.ErrTopicAliasInvalid
+		}
+	}
 	if !cl.Net.Inline && !IsValidFilter(pk.TopicName, true) {
 		return nil
 	}
@@ -884,22 +1002,8 @@ func (s *Server) processPublish(cl *Client, pk packets.Packet) error {
 		return s.DisconnectClient(cl, packets.ErrReceiveMaximum) // ~[MQTT-3.3.4-7] ~[MQTT-3.3.4-8]
 	}
 
-	if !cl.Net.Inline && !s.hooks.OnACLCheck(cl, pk.TopicName, true) {
-		if pk.FixedHeader.Qos == 0 {
-			return nil
-		}
-
-		if cl.Properties.ProtocolVersion != 5 {
-			return s.DisconnectClient(cl, packets.ErrNotAuthorized)
-		}
-
-		ackType := packets.Puback
-		if pk.FixedHeader.Qos == 2 {
-			ackType = packets.Pubrec
-		}
-
-		ack := s.buildAck(pk.PacketID, ackType, 0, pk.Properties, packets.ErrNotAuthorized)
-		return cl.WritePacket(ack)
+	if !cl.Net.Inline && !s.checkACL(cl, pk.TopicName, true) {
+		return s.refusePublish(cl, pk, packets.ErrNotAuthorized)
 	}
 
 	pk.Origin = cl.ID
@@ -922,7 +1026,7 @@ func (s *Server) processPublish(cl *Client, pk packets.Packet) error {
 		}
 	}
 
-	if pk.Properties.TopicAliasFlag && pk.Properties.TopicAlias > 0 { // [MQTT-3.3.2-11]
+	if s.namespace == nil && pk.Properties.TopicAliasFlag && pk.Properties.TopicAlias > 0 { // [MQTT-3.3.2-11]
 		pk.TopicName = cl.State.TopicAliases.Inbound.Set(pk.Properties.TopicAlias, pk.TopicName)
 	}
 
@@ -930,6 +1034,12 @@ func (s *Server) processPublish(cl *Client, pk packets.Packet) error {
 		pk.FixedHeader.Qos = s.Options.Capabilities.MaximumQos // [MQTT-3.2.2-9] Reduce qos based on server max qos capability
 	}
 
+	// Check the authorizer and packet identifier first. A rejected publish
+	// must not enter the retained index, the peer link or the usage meter.
+	if s.namespace != nil && s.namespace.hook != nil && !cl.Net.Inline && !s.namespace.hook.AllowPublish(cl.ID) {
+		s.namespace.hook.OnQuotaExceeded()
+		return s.refusePublish(cl, pk, packets.ErrQuotaExceeded)
+	}
 	pkx, err := s.hooks.OnPublish(cl, pk)
 	if err == nil {
 		pk = pkx
@@ -1014,6 +1124,9 @@ type DeliverOptions struct {
 // It is intended for packets which have already been processed elsewhere, such as messages
 // forwarded from another node in a cluster.
 func (s *Server) DeliverLocal(pk packets.Packet, opts DeliverOptions) {
+	if s.namespaces != nil {
+		return // unscoped peer packets cannot be routed in namespace mode
+	}
 	s.deliverToSubscribers(pk, opts.SharedFilters)
 }
 
@@ -1077,7 +1190,7 @@ func (s *Server) publishToClient(cl *Client, sub packets.Subscription, pk packet
 	}
 
 	out := pk.Copy(false)
-	if !s.hooks.OnACLCheck(cl, pk.TopicName, false) {
+	if !s.checkACL(cl, pk.TopicName, false) {
 		return out, packets.ErrNotAuthorized
 	}
 	if !sub.FwdRetainedFlag && ((cl.Properties.ProtocolVersion == 5 && !sub.RetainAsPublished) || cl.Properties.ProtocolVersion < 5) { // ![MQTT-3.3.1-13] [v3 MQTT-3.3.1-9]
@@ -1354,11 +1467,14 @@ func (s *Server) processSubscribe(cl *Client, pk packets.Packet) error {
 			reasonCodes[i] = packets.ErrTopicFilterInvalid.Code
 		} else if sub.NoLocal && IsSharedFilter(sub.Filter) {
 			reasonCodes[i] = packets.ErrProtocolViolationInvalidSharedNoLocal.Code // [MQTT-3.8.3-4]
-		} else if !s.hooks.OnACLCheck(cl, sub.Filter, false) {
+		} else if !s.checkACL(cl, sub.Filter, false) {
 			reasonCodes[i] = packets.ErrNotAuthorized.Code
 			if s.Options.Capabilities.Compatibilities.ObscureNotAuthorized {
 				reasonCodes[i] = packets.ErrUnspecifiedError.Code
 			}
+		} else if s.namespace != nil && s.namespace.hook != nil && !s.namespace.allowSubscription(cl, sub.Filter) {
+			reasonCodes[i] = packets.ErrQuotaExceeded.Code
+			s.namespace.hook.OnQuotaExceeded()
 		} else {
 			isNew := s.Topics.Subscribe(cl.ID, sub) // [MQTT-3.8.4-3]
 			if isNew {
@@ -1457,6 +1573,9 @@ func (s *Server) processUnsubscribe(cl *Client, pk packets.Packet) error {
 
 // UnsubscribeClient unsubscribes a client from all of their subscriptions.
 func (s *Server) UnsubscribeClient(cl *Client) {
+	if s.namespaces != nil || cl.identity.Namespace != s.namespace {
+		return
+	}
 	i := 0
 	filterMap := cl.State.Subscriptions.GetAll()
 	filters := make([]packets.Subscription, len(filterMap))
@@ -1480,6 +1599,9 @@ func (s *Server) UnsubscribeClient(cl *Client) {
 
 // processAuth processes an Auth packet.
 func (s *Server) processAuth(cl *Client, pk packets.Packet) error {
+	if s.namespace != nil {
+		return packets.ErrProtocolViolation // no enhanced authentication was negotiated
+	}
 	_, err := s.hooks.OnAuthPacket(cl, pk)
 	if err != nil {
 		return err
@@ -1554,8 +1676,14 @@ func (s *Server) publishSysTopics() {
 	atomic.StoreInt64(&s.Info.Threads, int64(runtime.NumGoroutine()))
 	atomic.StoreInt64(&s.Info.Time, time.Now().Unix())
 	atomic.StoreInt64(&s.Info.Uptime, time.Now().Unix()-atomic.LoadInt64(&s.Info.Started))
-	atomic.StoreInt64(&s.Info.ClientsTotal, int64(s.Clients.Len()))
-	atomic.StoreInt64(&s.Info.ClientsDisconnected, atomic.LoadInt64(&s.Info.ClientsTotal)-atomic.LoadInt64(&s.Info.ClientsConnected))
+	total := int64(s.Clients.Len())
+	if s.namespaces != nil {
+		s.maintain(func(v *Server, _ int64) {
+			total += int64(v.Clients.Len())
+		})
+	}
+	atomic.StoreInt64(&s.Info.ClientsTotal, total)
+	atomic.StoreInt64(&s.Info.ClientsDisconnected, max(0, total-atomic.LoadInt64(&s.Info.ClientsConnected)))
 
 	info := s.Info.Clone()
 	topics := map[string]string{
@@ -1597,6 +1725,9 @@ func (s *Server) publishSysTopics() {
 func (s *Server) Close() error {
 	close(s.done)
 	s.Log.Info("gracefully stopping server")
+	if s.namespaces != nil {
+		s.namespaces.shutdown()
+	}
 	s.Listeners.CloseAll(s.closeListenerClients)
 	s.hooks.OnStopped()
 	s.hooks.Stop()
@@ -1616,6 +1747,10 @@ func (s *Server) closeListenerClients(listener string) {
 // sendLWT issues an LWT message to a topic when a client disconnects.
 func (s *Server) sendLWT(cl *Client) {
 	if atomic.LoadUint32(&cl.Properties.Will.Flag) == 0 {
+		return
+	}
+
+	if s.namespace != nil && s.namespace.closing() {
 		return
 	}
 
@@ -1796,6 +1931,9 @@ func subscriptionFromStore(sub storage.Subscription) packets.Subscription {
 // record them. Any offline session with the same id is replaced; if a client with the same
 // id is connected, ErrSessionActive is returned.
 func (s *Server) RestoreSession(c storage.Client, subs []storage.Subscription, inflight []storage.Message) (*Client, error) {
+	if s.namespaces != nil {
+		return nil, ErrNamespaceRequired
+	}
 	if existing, ok := s.Clients.Get(c.ID); ok {
 		if !existing.Closed() {
 			return nil, ErrSessionActive
@@ -1807,7 +1945,11 @@ func (s *Server) RestoreSession(c storage.Client, subs []storage.Subscription, i
 	}
 
 	cl := s.clientFromStore(c)
+	cl.identity.Principal = c.Principal
 	cl.Stop(packets.ErrSessionTakenOver)
+	if c.Disconnected > 0 {
+		atomic.StoreInt64(&cl.State.disconnected, c.Disconnected)
+	}
 	s.Clients.Add(cl)
 
 	filters := make([]packets.Subscription, 0, len(subs))
@@ -1868,21 +2010,7 @@ func (s *Server) ExtractSession(id string) (c storage.Client, subs []storage.Sub
 
 	c = clientToStore(cl)
 	filters := cl.State.Subscriptions.GetAll()
-	for _, sub := range filters {
-		subs = append(subs, storage.Subscription{
-			Client:            id,
-			Filter:            sub.Filter,
-			Identifier:        sub.Identifier,
-			RetainHandling:    sub.RetainHandling,
-			Qos:               sub.Qos,
-			RetainAsPublished: sub.RetainAsPublished,
-			NoLocal:           sub.NoLocal,
-		})
-	}
-
-	for _, pk := range cl.State.Inflight.GetAll(false) {
-		inflight = append(inflight, messageToStore(id, pk))
-	}
+	subs, inflight = cl.sessionMessages(filters)
 
 	// Mark the session as taken over before disconnecting, so that the client's own
 	// disconnect handling doesn't clean up the session concurrently.
@@ -1909,15 +2037,60 @@ func (s *Server) ExtractSession(id string) (c storage.Client, subs []storage.Sub
 	}
 
 	cl.ClearInflights()
-	s.Clients.Delete(id)
+	s.Clients.deleteCurrent(cl)
 
 	return c, subs, inflight, true
+}
+
+// SessionMessages snapshots a client's subscription and inflight indexes
+// without removing the session. Both indexes provide synchronized snapshots.
+func (cl *Client) SessionMessages() (subs []storage.Subscription, inflight []storage.Message) {
+	return cl.sessionMessages(cl.State.Subscriptions.GetAll())
+}
+
+func (cl *Client) sessionMessages(filters map[string]packets.Subscription) (subs []storage.Subscription, inflight []storage.Message) {
+	id := cl.ID
+	for _, sub := range filters {
+		subs = append(subs, storage.Subscription{
+			Client:            id,
+			Filter:            sub.Filter,
+			Identifier:        sub.Identifier,
+			RetainHandling:    sub.RetainHandling,
+			Qos:               sub.Qos,
+			RetainAsPublished: sub.RetainAsPublished,
+			NoLocal:           sub.NoLocal,
+		})
+	}
+
+	for _, pk := range cl.State.Inflight.GetAll(false) {
+		inflight = append(inflight, messageToStore(id, pk))
+	}
+
+	return subs, inflight
+}
+
+// SessionMetadata captures CONNECT state on the client's own read goroutine.
+func (cl *Client) SessionMetadata() storage.Client { return clientToStore(cl) }
+
+// DelayedWill returns the pending will for this session, if any.
+func (s *Server) DelayedWill(id string) (packets.Packet, bool) { return s.loop.willDelayed.Get(id) }
+
+// RestoreDelayedWill reinstates a persisted will on an offline session.
+func (s *Server) RestoreDelayedWill(cl *Client, pk packets.Packet) error {
+	if s.namespaces != nil || cl.identity.Namespace != s.namespace || !cl.Closed() || pk.Origin != cl.ID ||
+		pk.FixedHeader.Type != packets.Publish || !IsValidFilter(pk.TopicName, true) || pk.Expiry <= 0 {
+		return ErrNamespaceInvalid
+	}
+	s.loop.willDelayed.Add(cl.ID, pk)
+	return nil
 }
 
 // clientToStore converts a client to a stored client.
 func clientToStore(cl *Client) storage.Client {
 	props := cl.Properties.Props.Copy(false)
 	return storage.Client{
+		Principal:       cl.identity.Principal,
+		Disconnected:    cl.StopTime(),
 		ID:              cl.ID,
 		T:               storage.ClientKey,
 		Remote:          cl.Net.Remote,
@@ -1999,7 +2172,7 @@ func (s *Server) loadRetained(v []storage.Message) {
 // clearExpiredClients deletes all clients which have been disconnected for longer
 // than their given expiry intervals.
 func (s *Server) clearExpiredClients(dt int64) {
-	for id, client := range s.Clients.GetAll() {
+	for _, client := range s.Clients.GetAll() {
 		disconnected := client.StopTime()
 		if disconnected == 0 {
 			continue
@@ -2010,9 +2183,12 @@ func (s *Server) clearExpiredClients(dt int64) {
 			expire = client.Properties.Props.SessionExpiryInterval
 		}
 
-		if disconnected+int64(expire) < dt {
+		if disconnected+int64(expire) < dt && s.Clients.deleteCurrent(client) {
+			if s.namespace != nil {
+				s.UnsubscribeClient(client)
+				client.ClearInflights()
+			}
 			s.hooks.OnClientExpired(client)
-			s.Clients.Delete(id) // [MQTT-4.1.0-2]
 		}
 	}
 }
@@ -2061,8 +2237,8 @@ func (s *Server) sendDelayedLWT(dt int64) {
 				s.retainMessage(cl, pk)
 			}
 			cl.Properties.Will = Will{} // [MQTT-3.1.2-10]
-			s.hooks.OnWillSent(cl, pk)
 			s.loop.willDelayed.Delete(id)
+			s.hooks.OnWillSent(cl, pk)
 		}
 	}
 }

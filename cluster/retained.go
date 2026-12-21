@@ -129,6 +129,7 @@ func (c *Cluster) OnRetainMessage(cl *mqtt.Client, pk packets.Packet, r int64) {
 	// have replaced it since, so make sure the local message matches the recorded version.
 	c.server.Topics.RetainMessage(pk.Copy(false))
 	c.countRetained()
+	c.storeRetained(v, deleted, pk)
 
 	frame, err := encodeRetained(v, deleted, pk)
 	if err != nil {
@@ -139,7 +140,7 @@ func (c *Cluster) OnRetainMessage(cl *mqtt.Client, pk packets.Packet, r int64) {
 	c.peersMu.RLock()
 	defer c.peersMu.RUnlock()
 	for _, p := range c.peers {
-		if p.send(frame) {
+		if p.send(c.wrapFrame(frame)) {
 			c.metrics.retainedSent.Add(1)
 		} else {
 			c.metrics.linkResyncs.Add(1)
@@ -177,6 +178,9 @@ func (c *Cluster) applyRetained(v retainVersion, deleted bool, pk packets.Packet
 	}
 	c.server.Topics.RetainMessage(pk)
 	c.countRetained()
+	if c.ready.Load() {
+		c.storeRetained(v, deleted, pk)
+	}
 	return true
 }
 
@@ -202,14 +206,14 @@ func (c *Cluster) retainedSnapshot() [][]byte {
 		}
 
 		if frame, err := encodeRetained(v, false, pk); err == nil {
-			frames = append(frames, frame)
+			frames = append(frames, c.wrapFrame(frame))
 		}
 	}
 
 	for topic, e := range c.retained {
 		if e.deleted {
 			frame, _ := encodeRetained(e.version, true, packets.Packet{TopicName: topic})
-			frames = append(frames, frame)
+			frames = append(frames, c.wrapFrame(frame))
 		}
 	}
 
@@ -246,7 +250,9 @@ func (c *Cluster) tombstoneLoop() {
 		case <-c.done:
 			return
 		case now := <-t.C:
-			c.expireTombstones(now)
+			for _, v := range c.partitions() {
+				v.expireTombstones(now)
+			}
 		}
 	}
 }

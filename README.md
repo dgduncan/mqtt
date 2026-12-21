@@ -212,6 +212,31 @@ A `*listeners.Config` may be passed to configure TLS.
 Examples of usage can be found in the [examples](examples) folder or [cmd/main.go](cmd/main.go).
 
 
+### Native multi-tenancy
+
+A single broker or a [shared cluster](cluster/MULTITENANCY.md) can serve several isolated tenants. The cluster uses a common set of listeners, peer connections and Raft voters. Each tenant has independent session ownership, routing, retained messages, shared subscription groups, delayed wills and connection and session limits. The deployment guide covers the CLI, Helm, Valkey, recovery and the live three-member tests.
+
+The [two-tenant example](examples/namespaces/main.go) serves independent MQTT namespaces on one listener. Run the demo on loopback with disposable passwords. It uses plaintext MQTT.
+
+```sh
+MQTT_ALPHA_PASSWORD=demo-a MQTT_BETA_PASSWORD=demo-b go run ./examples/namespaces
+```
+
+Connect two clients to `127.0.0.1:1883` as `alpha` and `beta`. Both can use client ID `device-1`, subscribe to `orders/#` and retain different values on `orders/1`. Run `go test -race -run '^TestNamespace' .` for the TCP and lifecycle tests.
+
+**Embedding the broker**
+
+1. Set `Options.AuthenticateNamespace` before calling `mqtt.New`. Leaving it nil preserves the existing single-tenant mode.
+2. Call `server.RegisterNamespace(id, acl)` once per tenant. Store the returned handle with the host's credential records. The broker never creates namespaces from MQTT traffic.
+3. Authenticate each CONNECT and return `mqtt.NamespaceIdentity{Namespace: handle, Principal: principal}`. Verify credentials and any client ID restrictions in the host. Empty principals, authentication errors, stale handles and handles from another server are rejected before session lookup. Within one namespace the MQTT client ID still owns the session. Restrict which principals can claim that ID when users have different permissions.
+4. Supply a concurrency-safe ACL for each namespace. It receives the authenticated identity, original client ID and topic or filter. Writes cover PUBLISH and will authorization at CONNECT. Reads cover subscription filters and message delivery. Network clients retain their original topics, including wildcard and shared subscription syntax.
+5. For trusted host operations, enable `Options.InlineClient` and use the handle's `Publish`, `Subscribe` and `Unsubscribe` methods. Inline calls bypass the network ACL. Use `Namespace.Stats()` for tenant counters. The root client and topic indexes contain no tenant sessions or subscriptions. Broker-wide `$SYS` messages stay private.
+6. Remove the credential mapping and call `Namespace.Close()` outside broker callbacks to disconnect clients, drain outstanding operations and discard state. Registering the same ID again creates an empty namespace with a new handle. Closing the server drains every namespace.
+
+**Usage and plan limits.** Use the [tenant hook](hooks/tenant/README.md) to meter accepted publishes, subscriber wire bytes, drops and connection time, limit publish rates and subscriptions, and hold new publishes against a shared monthly egress allowance.
+
+**Clustered operation.** Register the same explicit `NamespaceScope` and `NamespaceLimits` on each member with `RegisterNamespaceScope`. Install one cluster hook on the root server before serving traffic. Use `Cluster.DeleteNamespace` for distributed deletion. `Namespace.Close` releases a local handle. Shared mode rejects legacy global hooks and MQTT enhanced authentication. See [cluster setup and lifecycle](cluster/MULTITENANCY.md).
+
 ## Server Options and Capabilities
 A number of configurable options are available which can be used to alter the behaviour or restrict access to certain features in the server.
 
@@ -381,6 +406,9 @@ For more information on how the badger hook works, or how to use it, see the [ex
 There is also a BoltDB hook which has been deprecated in favour of Badger, but if you need it, check [examples/persistence/bolt/main.go](examples/persistence/bolt/main.go).
 
 ### Clustering (experimental)
+
+The following example covers a single tenant. For shared clusters use the [multi-tenancy guide](cluster/MULTITENANCY.md).
+
 The cluster hook joins multiple servers into one logical broker. A message published on any node reaches matching subscribers on every node, and a client can reconnect to any node and resume its session. Nodes find each other and detect failures using gossip ([hashicorp/memberlist](https://github.com/hashicorp/memberlist)). Each node announces the topic filters its clients subscribe to, and forwards each publish once to every other node with matching subscribers. A session registry, replicated with [hashicorp/raft](https://github.com/hashicorp/raft), records which node owns each client id.
 ```go
 node, err := cluster.New(server, cluster.Options{

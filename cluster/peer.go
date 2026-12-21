@@ -6,6 +6,7 @@ package cluster
 
 import (
 	"bufio"
+	"context"
 	"io"
 	"net"
 	"sync"
@@ -26,6 +27,7 @@ const (
 type peer struct {
 	c        *Cluster
 	name     string
+	fair     *tenantQueue
 	queue    chan []byte // encoded frames waiting to be written
 	done     chan struct{}
 	draining atomic.Bool // the peer is draining, so mustn't be sent sessions
@@ -37,17 +39,33 @@ type peer struct {
 }
 
 func newPeer(c *Cluster, name, addr string) *peer {
-	return &peer{
-		c:     c,
-		name:  name,
-		addr:  addr,
-		queue: make(chan []byte, c.opts.PeerQueueSize),
-		done:  make(chan struct{}),
+	p := &peer{
+		c:    c,
+		name: name,
+		addr: addr,
+		done: make(chan struct{}),
 	}
+	if c.clusterCore != nil && c.tenants != nil {
+		p.fair = newTenantQueue(c.opts.PeerQueueSize, c.opts.PeerQueueBytes)
+	} else {
+		p.queue = make(chan []byte, c.opts.PeerQueueSize)
+	}
+	return p
+}
+
+func (p *peer) queued() int {
+	if p.fair != nil {
+		return p.fair.len()
+	}
+	return len(p.queue)
 }
 
 // send queues a frame for the peer, returning false if the queue is full.
 func (p *peer) send(frame []byte) bool {
+	if p.fair != nil {
+		ok, _ := p.fair.push(frame)
+		return ok
+	}
 	select {
 	case p.queue <- frame:
 		return true
@@ -71,6 +89,21 @@ func (p *peer) sendWait(frame []byte, timeout time.Duration) (queued, waited boo
 
 	t := time.NewTimer(timeout)
 	defer t.Stop()
+	if p.fair != nil {
+		for {
+			ok, room := p.fair.push(frame)
+			if ok || room == nil {
+				return ok, true
+			}
+			select {
+			case <-room:
+			case <-p.done:
+				return false, true
+			case <-t.C:
+				return false, true
+			}
+		}
+	}
 	select {
 	case p.queue <- frame:
 		return true, true
@@ -166,7 +199,7 @@ func (p *peer) serve() (connected bool, err error) {
 	addr := p.addr
 	p.mu.Unlock()
 
-	conn, err := net.DialTimeout("tcp", addr, p.c.opts.DialTimeout)
+	conn, err := dialPeer(context.Background(), addr, p.c.opts.DialTimeout, p.c.opts.PeerTLS)
 	if err != nil {
 		return false, err
 	}
@@ -208,23 +241,38 @@ func (p *peer) serve() (connected bool, err error) {
 
 	// Any route deltas still queued from before the snapshot are replayed after it.
 	// That's safe, as the last queued change to each filter matches the snapshot.
-	hello := encodeFrame(frameHello, []byte(p.c.opts.NodeName))
-	if err := write(hello, p.c.routeSnapshot()); err != nil {
+	hello := p.c.hello()
+	if err := write(hello); err != nil {
 		return true, err
 	}
 
-	// Retained message changes are ordered by version rather than by the link, so it
-	// doesn't matter whether queued changes are older or newer than the snapshot.
-	for frames := p.c.retainedSnapshot(); len(frames) > 0; {
-		n := min(len(frames), maxWriteBatch)
-		if err := write(frames[:n]...); err != nil {
+	for _, view := range p.c.partitions() {
+		if err := write(view.routeSnapshot()); err != nil {
 			return true, err
 		}
-		frames = frames[n:]
+		// Retained message changes are ordered by version rather than by the link, so it
+		// doesn't matter whether queued changes are older or newer than the snapshot.
+		for frames := view.retainedSnapshot(); len(frames) > 0; {
+			n := min(len(frames), maxWriteBatch)
+			if err := write(frames[:n]...); err != nil {
+				return true, err
+			}
+			frames = frames[n:]
+		}
 	}
 
+	var available <-chan struct{}
+	if p.fair != nil {
+		available = p.fair.available
+	}
 	for {
 		select {
+		case <-available:
+			if batch := p.fair.take(); len(batch) > 0 {
+				if err := write(batch...); err != nil {
+					return true, err
+				}
+			}
 		case <-p.done:
 			return true, nil
 		case <-closed:

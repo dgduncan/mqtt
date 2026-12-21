@@ -88,6 +88,17 @@ func (cl *Clients) Delete(id string) {
 	delete(cl.internal, id)
 }
 
+// deleteCurrent refuses to evict a replacement connection for the same ID.
+func (cl *Clients) deleteCurrent(client *Client) bool {
+	cl.Lock()
+	defer cl.Unlock()
+	if cl.internal[client.ID] != client {
+		return false
+	}
+	delete(cl.internal, client.ID)
+	return true
+}
+
 // GetByListener returns clients matching a listener id.
 func (cl *Clients) GetByListener(id string) []*Client {
 	cl.RLock()
@@ -103,13 +114,18 @@ func (cl *Clients) GetByListener(id string) []*Client {
 
 // Client contains information about a client known by the broker.
 type Client struct {
-	Properties   ClientProperties // client properties
-	State        ClientState      // the operational state of the client.
-	Net          ClientConnection // network connection state of the client
-	ID           string           // the client id.
-	ops          *ops             // ops provides a reference to server ops.
-	sync.RWMutex                  // mutex
+	identity     NamespaceIdentity // bound once, before session admission
+	Properties   ClientProperties  // client properties
+	State        ClientState       // the operational state of the client.
+	Net          ClientConnection  // network connection state of the client
+	ID           string            // the client id.
+	ops          *ops              // ops provides a reference to server ops.
+	sync.RWMutex                   // mutex
 }
+
+// Identity returns the authenticated namespace and principal. It is zero for
+// ordinary single-tenant clients and before a namespace has been authenticated.
+func (cl *Client) Identity() NamespaceIdentity { return cl.identity }
 
 // ClientConnection contains the connection transport and metadata for the client.
 type ClientConnection struct {

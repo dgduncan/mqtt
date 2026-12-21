@@ -6,14 +6,25 @@ metadata:
 spec:
   serviceName: {{ include "mochi.peers" . }}
   replicas: {{ .Values.replicaCount }}
-  # Nodes start one at a time, and a rolling update replaces one node at a time, waiting
-  # for it to rejoin and become ready. The session registry is kept in memory, so the
-  # cluster must never lose every node at once.
-  podManagementPolicy: OrderedReady
+  # Persisted voters must be able to regain a quorum after a cold start.
+  podManagementPolicy: {{ ternary "Parallel" "OrderedReady" .Values.persistence.enabled }}
   updateStrategy:
     type: RollingUpdate
   selector:
     matchLabels: {{- include "mochi.selectorLabels" . | nindent 6 }}
+  {{- if .Values.persistence.enabled }}
+  volumeClaimTemplates:
+    - metadata:
+        name: raft
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        {{- with .Values.persistence.storageClassName }}
+        storageClassName: {{ . | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.persistence.size | quote }}
+  {{- end }}
   template:
     metadata:
       labels:
@@ -36,6 +47,7 @@ spec:
         runAsNonRoot: true
         runAsUser: 65532
         runAsGroup: 65532
+        fsGroup: 65532
         seccompProfile: { type: RuntimeDefault }
       {{- if .Values.topologySpread.enabled }}
       topologySpreadConstraints:
@@ -82,7 +94,21 @@ spec:
                   name: {{ include "mochi.gossipSecret" . }}
                   key: {{ .Values.cluster.gossipKey.secretKey }}
             {{- end }}
-            {{- if include "mochi.useAuthFile" . }}
+            {{- if .Values.persistence.enabled }}
+            - { name: MQTT_DATA_DIR, value: /var/lib/mochi/raft }
+            {{- end }}
+            {{- if .Values.namespaces.existingSecret }}
+            - { name: MQTT_NAMESPACE_FILE, value: /etc/mochi/tenants/tenants.json }
+            - { name: MQTT_PEER_TLS_DIR, value: /etc/mochi/peers }
+            {{- if .Values.namespaces.valkeySecret }}
+            - name: MQTT_VALKEY_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.namespaces.valkeySecret | quote }}
+                  key: url
+            - { name: MQTT_STATE_PREFIX, value: {{ .Values.namespaces.statePrefix | quote }} }
+            {{- end }}
+            {{- else if include "mochi.useAuthFile" . }}
             - { name: MQTT_AUTH_FILE, value: /etc/mochi/auth/{{ .Values.auth.secretKey }} }
             {{- else }}
             - { name: MQTT_ALLOW_ALL, value: "true" }
@@ -138,6 +164,13 @@ spec:
             failureThreshold: 6
           resources: {{- toYaml .Values.resources | nindent 12 }}
           volumeMounts:
+            {{- if .Values.persistence.enabled }}
+            - { name: raft, mountPath: /var/lib/mochi/raft }
+            {{- end }}
+            {{- if .Values.namespaces.existingSecret }}
+            - { name: tenants, mountPath: /etc/mochi/tenants, readOnly: true }
+            - { name: peers, mountPath: /etc/mochi/peers, readOnly: true }
+            {{- end }}
             {{- if include "mochi.useAuthFile" . }}
             - { name: auth, mountPath: /etc/mochi/auth, readOnly: true }
             {{- end }}
@@ -145,6 +178,12 @@ spec:
             - { name: tls, mountPath: /etc/mochi/tls, readOnly: true }
             {{- end }}
       volumes:
+        {{- if .Values.namespaces.existingSecret }}
+        - name: tenants
+          secret: { secretName: {{ .Values.namespaces.existingSecret | quote }} }
+        - name: peers
+          secret: { secretName: {{ .Values.namespaces.peerTLSSecret | quote }} }
+        {{- end }}
         {{- if include "mochi.useAuthFile" . }}
         - name: auth
           secret: { secretName: {{ include "mochi.authSecret" . }} }

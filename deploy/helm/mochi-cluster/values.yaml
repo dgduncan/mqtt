@@ -26,6 +26,19 @@ cluster:
     secretKey: gossip-key
     create: true
 
+# Native multi-tenancy. Supply one Secret containing tenants.json, plus
+# a dedicated peer TLS Secret containing ca.crt, tls.crt and tls.key.
+namespaces:
+  existingSecret: ""
+  peerTLSSecret: ""
+  valkeySecret: ""  # key "url" in this Secret holds a redis:// or rediss:// URL
+  statePrefix: ""   # unique per independent Raft group
+
+persistence:
+  enabled: false
+  size: 2Gi
+  storageClassName: ""
+
 auth:
   # Clients are checked against an auth ledger (see hooks/auth/ledger.go), from an
   # existing secret holding auth.yaml, or the ledger below rendered into a secret.

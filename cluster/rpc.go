@@ -16,7 +16,9 @@ import (
 
 	"github.com/hashicorp/raft"
 
+	mqtt "github.com/dgduncan/mqtt/v3"
 	"github.com/dgduncan/mqtt/v3/hooks/storage"
+	"github.com/dgduncan/mqtt/v3/packets"
 )
 
 // Request frames. A request is sent on its own connection to a node's forward listener,
@@ -37,6 +39,8 @@ const (
 	statusStaleClaim
 	statusNotLeader
 	statusNotHeld
+	statusQuota
+	statusUnavailable
 )
 
 var (
@@ -77,6 +81,14 @@ func registryRequestName(t byte) string {
 		return "adopt"
 	case frameConfirmRequest:
 		return "confirm"
+	case frameOffline:
+		return "offline"
+	case frameLifecycle:
+		return "namespace lifecycle"
+	case frameBarrier:
+		return "namespace barrier"
+	case frameFresh:
+		return "bootstrap probe"
 	default:
 		return fmt.Sprintf("frame-%02x", t)
 	}
@@ -84,6 +96,8 @@ func registryRequestName(t byte) string {
 
 // sessionState is a session moved between nodes.
 type sessionState struct {
+	DelayedWill   *packets.Packet        `json:"delayed_will,omitempty"`
+	Scope         *mqtt.NamespaceScope   `json:"scope,omitempty"`
 	Client        storage.Client         `json:"client"`
 	Subscriptions []storage.Subscription `json:"subscriptions,omitempty"`
 	Inflight      []storage.Message      `json:"inflight,omitempty"`
@@ -114,8 +128,7 @@ func (c *Cluster) call(ctx context.Context, addr string, t byte, body []byte) (p
 		err = rpcErr
 	}()
 
-	d := net.Dialer{Timeout: c.opts.ClaimTimeout}
-	conn, err := d.DialContext(ctx, "tcp", addr)
+	conn, err := dialPeer(ctx, addr, c.opts.ClaimTimeout, c.opts.PeerTLS)
 	if err != nil {
 		return nil, err
 	}
@@ -131,7 +144,7 @@ func (c *Cluster) call(ctx context.Context, addr string, t byte, body []byte) (p
 	}
 
 	phase = "write"
-	if _, err := conn.Write(encodeFrame(t, body)); err != nil {
+	if err := c.writeRPC(conn, t, body); err != nil {
 		return nil, err
 	}
 
@@ -142,6 +155,10 @@ func (c *Cluster) call(ctx context.Context, addr string, t byte, body []byte) (p
 	}
 
 	phase = "response"
+	rt, resp, err = c.readResponse(rt, resp)
+	if err != nil {
+		return nil, err
+	}
 	if rt != frameResponse || len(resp) == 0 {
 		return nil, ErrMalformedFrame
 	}
@@ -153,6 +170,10 @@ func (c *Cluster) call(ctx context.Context, addr string, t byte, body []byte) (p
 		return nil, errStaleClaim
 	case statusNotLeader:
 		return nil, errNotLeader
+	case statusQuota:
+		return nil, ErrNamespaceQuota
+	case statusUnavailable:
+		return nil, ErrNamespaceUnavailable
 	case statusNotHeld:
 		return nil, errNotHeld
 	default:
@@ -170,6 +191,10 @@ func (c *Cluster) serveRequest(conn net.Conn, t byte, body []byte) {
 		resp = []byte{statusStaleClaim}
 	case errors.Is(err, errNotLeader):
 		resp = []byte{statusNotLeader}
+	case errors.Is(err, ErrNamespaceQuota):
+		resp = []byte{statusQuota}
+	case errors.Is(err, ErrNamespaceUnavailable):
+		resp = []byte{statusUnavailable}
 	case errors.Is(err, errNotHeld):
 		resp = []byte{statusNotHeld}
 	case err != nil:
@@ -179,20 +204,48 @@ func (c *Cluster) serveRequest(conn net.Conn, t byte, body []byte) {
 	}
 
 	_ = conn.SetWriteDeadline(time.Now().Add(c.opts.WriteTimeout))
-	if _, err := conn.Write(encodeFrame(frameResponse, resp)); err != nil {
+	if _, err := conn.Write(c.wrapFrame(encodeFrame(frameResponse, resp))); err != nil {
 		c.log.Debug("registry response failed", "operation", registryRequestName(t),
 			"peer", conn.RemoteAddr().String(), "phase", "write_response", "error", err)
 	}
 }
 
 func (c *Cluster) handleRequest(t byte, body []byte) ([]byte, error) {
+	if t == frameFresh {
+		if c.namespace != nil || c.raft == nil || len(body) != 1 || body[0] != c.protocol() {
+			return nil, ErrMalformedFrame
+		}
+		if _, leader := c.raft.LeaderWithID(); c.raft.LastIndex() == 0 && leader == "" {
+			return []byte{1}, nil
+		}
+		return []byte{0}, nil
+	}
+	if t == frameBarrier {
+		scope, rest, err := readScope(body)
+		if err != nil || c.tenants == nil || c.namespace != nil || len(rest) != 1 {
+			return nil, ErrMalformedFrame
+		}
+		if !c.observed(scope, rest[0]) {
+			return nil, ErrNamespaceUnavailable
+		}
+		return body, nil
+	}
+	if t == frameLifecycle {
+		if c.namespace == nil || len(body) != 1 || (body[0] != cmdRetire && body[0] != cmdSuspend && body[0] != cmdResume) {
+			return nil, ErrMalformedFrame
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), c.opts.ClaimTimeout)
+		defer cancel()
+		_, err := c.applyLocal(ctx, body)
+		return nil, err
+	}
 	id, b, err := readString(body)
 	if err != nil {
 		return nil, err
 	}
 
 	switch t {
-	case frameClaimRequest, frameReleaseRequest:
+	case frameClaimRequest, frameReleaseRequest, frameOffline:
 		node, b, err := readString(b)
 		if err != nil {
 			return nil, err
@@ -204,9 +257,9 @@ func (c *Cluster) handleRequest(t byte, body []byte) ([]byte, error) {
 		if t == frameClaimRequest {
 			cmd := encodeClaim(id, node)
 			if len(b) > 0 { // a conditional claim
-				expected, _, err := readString(b)
-				if err != nil {
-					return nil, err
+				expected, rest, err := readString(b)
+				if err != nil || len(rest) > 0 || expected == "" {
+					return nil, ErrMalformedFrame
 				}
 				cmd = encodeClaimIf(id, node, expected)
 			}
@@ -219,10 +272,17 @@ func (c *Cluster) handleRequest(t byte, body []byte) ([]byte, error) {
 		}
 
 		epoch, n := binary.Uvarint(b)
-		if n <= 0 {
+		if n <= 0 || n != len(b) {
 			return nil, ErrMalformedFrame
 		}
-		_, err = c.applyLocal(ctx, encodeRelease(id, node, epoch))
+		cmd := encodeRelease(id, node, epoch)
+		if t == frameOffline {
+			if c.namespace == nil {
+				return nil, ErrMalformedFrame
+			}
+			cmd[0] = cmdOffline
+		}
+		_, err = c.applyLocal(ctx, cmd)
 		return nil, err
 
 	case frameConfirmRequest:
@@ -238,7 +298,7 @@ func (c *Cluster) handleRequest(t byte, body []byte) ([]byte, error) {
 		// confirmation for a read-only readiness check. Older peers already
 		// accept this request and confirm it through Raft, returning false;
 		// that lets a new node become ready during a rolling upgrade.
-		if id == "" && epoch == 0 {
+		if c.namespace == nil && id == "" && epoch == 0 {
 			ctx, cancel := context.WithTimeout(context.Background(), readinessTimeout)
 			defer cancel()
 			if err := c.verifyRegistry(ctx); err != nil {
@@ -267,7 +327,7 @@ func (c *Cluster) handleRequest(t byte, body []byte) ([]byte, error) {
 
 	case frameTakeoverRequest:
 		epoch, n := binary.Uvarint(b)
-		if n <= 0 || len(b) != n+1 {
+		if n <= 0 || len(b) != n+1 || b[n] > 1 {
 			return nil, ErrMalformedFrame
 		}
 
@@ -341,7 +401,7 @@ func decodeClaimResult(b []byte) (res claimResult, err error) {
 
 // applyLocal applies a registry command, if this node is the raft leader.
 func (c *Cluster) applyLocal(ctx context.Context, cmd []byte) (any, error) {
-	if c.raft.State() != raft.Leader {
+	if c.raft == nil || c.raft.State() != raft.Leader {
 		return nil, errNotLeader
 	}
 
@@ -350,6 +410,12 @@ func (c *Cluster) applyLocal(ctx context.Context, cmd []byte) (any, error) {
 		timeout = time.Until(deadline)
 	}
 
+	if c.tenants != nil {
+		if c.namespace == nil {
+			return nil, ErrNamespaceUnavailable
+		}
+		cmd = append(appendScope(nil, c.scope), cmd...)
+	}
 	f := c.raft.Apply(cmd, timeout)
 	if err := f.Error(); err != nil {
 		if errors.Is(err, raft.ErrNotLeader) || errors.Is(err, raft.ErrLeadershipLost) {
@@ -358,6 +424,9 @@ func (c *Cluster) applyLocal(ctx context.Context, cmd []byte) (any, error) {
 		return nil, err
 	}
 
+	if err, ok := f.Response().(error); ok {
+		return nil, err
+	}
 	return f.Response(), nil
 }
 
@@ -420,6 +489,9 @@ func (c *Cluster) proposeOnce(ctx context.Context, t byte, cmd, body []byte, com
 				return res, nil, err
 			}
 			if lastErr == nil {
+				if errors.Is(err, ErrNamespaceQuota) || errors.Is(err, ErrNamespaceUnavailable) {
+					return nil, nil, err
+				}
 				lastErr = err
 			}
 		} else if _, leader := c.raft.LeaderWithID(); leader != "" {
@@ -433,6 +505,9 @@ func (c *Cluster) proposeOnce(ctx context.Context, t byte, cmd, body []byte, com
 				}
 				if err == nil {
 					return nil, resp, nil
+				}
+				if errors.Is(err, ErrNamespaceQuota) || errors.Is(err, ErrNamespaceUnavailable) {
+					return nil, nil, err
 				}
 				lastErr = err
 			} else if lastErr == nil {
@@ -538,9 +613,9 @@ func (c *Cluster) claim(ctx context.Context, id string) (claimResult, error) {
 // If the claimant then refused the client, nobody would take the session over and it would
 // be dropped, so the claimant carries on with the committed claim instead.
 func (c *Cluster) claimCommitted(id string) func() (any, bool) {
-	before, _ := c.registry.owner(id)
+	before, _ := c.sessionRegistry().owner(id)
 	return func() (any, bool) {
-		res, ok := c.registry.claimedSince(id, c.opts.NodeName, before.Epoch)
+		res, ok := c.sessionRegistry().claimedSince(id, c.opts.NodeName, before.Epoch)
 		return res, ok
 	}
 }
@@ -621,7 +696,37 @@ func (c *Cluster) takeover(node, id string, epoch uint64, clean bool) (*sessionS
 	if err := json.Unmarshal(resp, state); err != nil {
 		return nil, err
 	}
+	if !c.validSession(id, state) {
+		return nil, ErrMalformedFrame
+	}
 	return state, nil
+}
+
+func (c *Cluster) validSession(id string, state *sessionState) bool {
+	if w := state.DelayedWill; w != nil && (w.Origin != id || w.FixedHeader.Type != packets.Publish || w.Expiry <= 0 || !mqtt.IsValidFilter(w.TopicName, true)) {
+		return false
+	}
+	if state.Client.ID != id {
+		return false
+	}
+	if c.namespace != nil {
+		if state.Scope == nil || *state.Scope != c.scope || state.Client.Principal == "" {
+			return false
+		}
+	} else if state.Scope != nil {
+		return false
+	}
+	for _, sub := range state.Subscriptions {
+		if sub.Client != id || !mqtt.IsValidFilter(sub.Filter, false) {
+			return false
+		}
+	}
+	for _, msg := range state.Inflight {
+		if msg.Client != id {
+			return false
+		}
+	}
+	return true
 }
 
 // peerAddr returns the forward address of a node, or "" if it isn't a known peer.

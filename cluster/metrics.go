@@ -162,26 +162,44 @@ func (c *Cluster) Stats() Stats {
 		s.RaftLastIndex = c.raft.LastIndex()
 	}
 
-	c.localMu.Lock()
-	s.LocalRoutes = len(c.local)
-	c.localMu.Unlock()
-
-	c.retainMu.Lock()
-	for _, e := range c.retained {
-		if e.deleted {
-			s.RetainedTombstones++
-		}
+	views := c.partitions()
+	if c.tenants != nil {
+		s.RetainedMessages = 0
 	}
-	c.retainMu.Unlock()
+	for _, v := range views {
+		v.localMu.Lock()
+		s.LocalRoutes += len(v.local)
+		v.localMu.Unlock()
+		if c.tenants != nil {
+			s.OwnedSessions += v.sessions.len()
+			s.RetainedMessages += v.server.Topics.Retained.Len()
+			i := v.server.Info.Clone()
+			s.SubscriberMessagesDropped += i.MessagesDropped
+			s.SubscriberInflightDropped += i.InflightDropped
+			s.SubscriberQuotaDropped += i.InflightQuotaDropped
+			s.SubscriberInflight += i.Inflight
+		}
+
+		v.retainMu.Lock()
+		for _, e := range v.retained {
+			if e.deleted {
+				s.RetainedTombstones++
+			}
+		}
+		v.retainMu.Unlock()
+	}
 
 	c.peersMu.RLock()
 	for name, p := range c.peers {
-		routes := len(c.remote.filters(name))
+		routes := 0
+		for _, v := range views {
+			routes += len(v.remote.filters(name))
+		}
 		s.RemoteRoutes += routes
 		s.Peers = append(s.Peers, PeerStats{
 			Name:      name,
 			Connected: p.connected(),
-			Queued:    len(p.queue),
+			Queued:    p.queued(),
 			Draining:  p.draining.Load(),
 			Routes:    routes,
 		})

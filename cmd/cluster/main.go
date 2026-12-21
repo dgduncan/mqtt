@@ -71,8 +71,8 @@ func run(ctx context.Context, cfg *config) error {
 	slog.SetDefault(logger)
 	logger.Info("starting mochi cluster node", "version", version, "node", cfg.NodeName)
 
-	server := mqtt.New(&mqtt.Options{InlineClient: true, Logger: logger})
-	if err := addAuth(server, cfg); err != nil {
+	server, err := configuredServer(cfg, logger)
+	if err != nil {
 		return err
 	}
 
@@ -85,6 +85,11 @@ func run(ctx context.Context, cfg *config) error {
 		return err
 	}
 
+	closeStorage, err := configureStorage(ctx, cfg, &opts)
+	if err != nil {
+		return err
+	}
+	defer closeStorage()
 	node, err := cluster.New(server, opts)
 	if err != nil {
 		return err
@@ -217,6 +222,13 @@ func clusterOptions(ctx context.Context, cfg *config, logger *slog.Logger) (clus
 		Memberlist:    ml,
 	}
 
+	if cfg.PeerTLSDir != "" {
+		tc, err := peerTLS(cfg.PeerTLSDir)
+		if err != nil {
+			return opts, err
+		}
+		opts.PeerTLS = tc
+	}
 	if len(cfg.Seeds) == 0 {
 		if !opts.Bootstrap {
 			return opts, errors.New("no seeds (MQTT_SEEDS) are set: set MQTT_BOOTSTRAP=true to run a new cluster")

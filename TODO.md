@@ -2,6 +2,60 @@
 
 Open issues that affect how the cluster works.
 
+## Tenant guardrails
+
+Keep policy configurable through [the tenant hook](hooks/tenant/README.md).
+The embedding application supplies plan thresholds and customer messaging.
+
+### P0 — Publish admission and reconnects
+
+- [ ] Count the full MQTT fixed header in `Client.ReadFixedHeader`, including
+      the encoded Remaining Length. Test exact limits and one byte over at
+      each length width. The 262,144-byte limit currently admits 262,147.
+- [ ] Measure attempted PUBLISH counts and encoded bytes per client and
+      namespace, including refusals. Check size and load as early as possible
+      before allocating the body. Keep accepted ingress and successful
+      delivery counters separate for accounting.
+- [ ] Extend [namespace admission](namespace_hook.go) with an optional
+      decision carrying allow, reject or disconnect, reason and retry delay.
+      Preserve existing hooks and MQTT 3.1.1 and 5 refusal behaviour. Support
+      observation mode that records the proposed action without applying it.
+- [ ] Use local token buckets for bursts and sustained load. Keep per-packet
+      decisions free of network calls. Distinguish client abuse from tenant
+      budget exhaustion and allowance holds so a shared limit cannot cause
+      every device to accrue strikes.
+- [ ] Share escalating cooldowns through Valkey across member changes. Key
+      them by namespace generation, authenticated principal and client ID.
+      Bound state, expire old strikes and test concurrent reconnects, member
+      restarts, store outages and isolation between identical client IDs.
+- [ ] Verify per-namespace retained count, retained bytes, offline queue
+      bytes and idle eviction across session moves and recovery. Add missing
+      enforcement and test that deletion or expiry releases capacity.
+
+### P1 — Connection and delivery pressure
+
+- [ ] Expose connection attempt and authentication outcome events for host
+      policy. Check cooldowns after authentication and before taking over
+      an existing session. Test shared credentials and fleet reconnects.
+- [ ] Budget final subscriber bytes across members, including fan-out,
+      replay and retries. Bound slow subscribers and subscription churn.
+      Test mixed QoS, cross-member delivery and bounded queues.
+- [ ] Export bounded metrics for attempted, accepted and refused traffic,
+      disconnects and cooldowns by reason. Provide per-device events to the
+      host without high-cardinality metric labels or per-packet logging.
+- [ ] Run a three-member test with nine healthy namespaces and one flooding
+      namespace. Compare observation and enforcement with the same nine
+      running alone. Verify zero cross-tenant deliveries. For each healthy
+      namespace, require zero unexpected disconnects, zero message loss and
+      less than 10% increase in p99 delivery latency.
+
+### P2 — Adaptive limits
+
+- [ ] Evaluate host-provided pressure signals for adaptive throttling after
+      validating fixed budgets and recovery under sustained load.
+
+## Cluster membership and session recovery
+
 - [x] **Make rolling replacement safe when pod IPs change and peer discovery is disrupted.** Fixed 2026-12-08.
   - Raft now resolves each voter's address from gossip by node name (`raftAddresses` in `cluster/registry.go`), falling back to the configured address. A survivor without a leader reaches replaced nodes at their new IPs, wins an election with their votes, and then records the new addresses. This is what the manual DNAT rule did in the [registry trace report](benchmark-results/2026-10-26-registry-trace/REPORT.md).
   - memberlist's `DeadNodeReclaimTime` now defaults to 5 seconds, so a replacement with the same name and a new IP is accepted soon after its predecessor is declared dead. Before, it was refused as a conflicting address until the dead node was forgotten.

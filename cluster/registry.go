@@ -5,6 +5,8 @@
 package cluster
 
 import (
+	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -219,7 +221,9 @@ func (r *registry) Snapshot() (raft.FSMSnapshot, error) {
 func (r *registry) Restore(rc io.ReadCloser) error {
 	defer rc.Close()
 	var state registryState
-	if err := json.NewDecoder(rc).Decode(&state); err != nil {
+	decoder := json.NewDecoder(rc)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&state); err != nil {
 		return err
 	}
 	if state.Owners == nil {
@@ -258,6 +262,7 @@ func (s *registrySnapshot) Release() {}
 // address other nodes can reach (the listener may be bound to all interfaces). It can be
 // partitioned, cutting the node off from raft traffic, for testing.
 type raftStream struct {
+	tlsConfig *tls.Config
 	net.Listener
 	advertise net.Addr
 
@@ -280,7 +285,7 @@ func (s *raftStream) Accept() (net.Conn, error) {
 }
 
 func (s *raftStream) Dial(addr raft.ServerAddress, timeout time.Duration) (net.Conn, error) {
-	conn, err := net.DialTimeout("tcp", string(addr), timeout)
+	conn, err := dialPeer(context.Background(), string(addr), timeout, s.tlsConfig)
 	if err != nil {
 		return nil, err
 	}
