@@ -35,6 +35,8 @@ type Allowance struct {
 	Unlimited     bool
 }
 
+type StorageLimits = mqtt.StorageLimits
+
 type Options struct {
 	// Zero disables each of the following limits.
 	MaxSubscriptions           int
@@ -52,6 +54,9 @@ type Options struct {
 	// Guardrails is opt-in. Existing publish, subscription and allowance
 	// limits remain in force even when guardrails run in observation mode.
 	Guardrails *Guardrails
+	// Storage is part of the cluster's replicated namespace configuration.
+	// It requires a coordinator backed by a shared state store.
+	Storage *StorageLimits
 }
 
 var (
@@ -77,6 +82,7 @@ type Hook struct {
 	run        string
 	wake       chan struct{}
 	guard      *guardState
+	storage    StorageLimits
 
 	mu               sync.Mutex
 	clients          map[string]bucket
@@ -133,6 +139,12 @@ func New(scope mqtt.NamespaceScope, opts Options) (*Hook, error) {
 	}
 	h := &Hook{scope: scope, opts: opts, memberRate: rate, run: xid.New().String(), wake: make(chan struct{}, 1),
 		clients: make(map[string]bucket), periods: make(map[time.Time]*period), deltas: make(map[time.Time]Counters)}
+	if opts.Storage != nil {
+		if !opts.Storage.Valid() {
+			return nil, ErrInvalidOptions
+		}
+		h.storage = *opts.Storage
+	}
 	if opts.Guardrails != nil {
 		var err error
 		if h.guard, err = newGuard(opts); err != nil {
@@ -148,6 +160,8 @@ func New(scope mqtt.NamespaceScope, opts Options) (*Hook, error) {
 }
 
 func (h *Hook) Scope() mqtt.NamespaceScope { return h.scope }
+
+func (h *Hook) NamespaceStorageLimits() StorageLimits { return h.storage }
 
 // FlushRequested signals approaching or exhausted credit without calling a
 // host callback on a packet goroutine. Requests coalesce until consumed.

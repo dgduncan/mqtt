@@ -191,11 +191,12 @@ type client struct {
 
 // connectOptions configures a test client's connection.
 type connectOptions struct {
-	password   string
-	user       string
-	persistent bool   // resume any existing session, rather than starting clean
-	expiry     uint32 // session expiry interval in seconds
-	will       *packets.ConnectParams
+	aliasMaximum uint16
+	password     string
+	user         string
+	persistent   bool   // resume any existing session, rather than starting clean
+	expiry       uint32 // session expiry interval in seconds
+	will         *packets.ConnectParams
 }
 
 // connect connects a client with a clean session, failing the test if it is refused.
@@ -235,6 +236,7 @@ func connectWire(t *testing.T, n *node, conn net.Conn, id string, o connectOptio
 			ClientIdentifier: id,
 		},
 	}
+	pk.Properties.TopicAliasMaximum = o.aliasMaximum
 	if o.user != "" {
 		pk.Connect.UsernameFlag = true
 		pk.Connect.Username = []byte(o.user)

@@ -79,6 +79,17 @@ func (f *tenantFSM) active(scope mqtt.NamespaceScope, limits mqtt.NamespaceLimit
 	return ok && !s.Deleted && !s.Suspended && s.Limits == limits
 }
 
+func encodeNamespaceOpen(l mqtt.NamespaceLimits) []byte {
+	cmd := binary.AppendUvarint([]byte{cmdOpen}, l.MaxClients)
+	cmd = binary.AppendUvarint(cmd, l.MaxSessions)
+	if l.Storage != (mqtt.StorageLimits{}) {
+		cmd = binary.AppendUvarint(cmd, l.Storage.MaxRetainedMessages)
+		cmd = binary.AppendUvarint(cmd, l.Storage.MaxRetainedBytes)
+		cmd = binary.AppendUvarint(cmd, l.Storage.MaxQueuedBytes)
+	}
+	return cmd
+}
+
 func (f *tenantFSM) Apply(l *raft.Log) any {
 	scope, cmd, err := readScope(l.Data)
 	if err != nil || len(cmd) == 0 {
@@ -94,10 +105,25 @@ func (f *tenantFSM) Apply(l *raft.Log) any {
 			return ErrMalformedFrame
 		}
 		sessions, k := binary.Uvarint(b[n:])
-		if k <= 0 || k+n != len(b) {
+		if k <= 0 {
 			return ErrMalformedFrame
 		}
 		limits := mqtt.NamespaceLimits{MaxClients: clients, MaxSessions: sessions}
+		// Original registrations ended after the two session limits.
+		if b = b[k+n:]; len(b) > 0 {
+			s := &limits.Storage
+			for _, dst := range []*uint64{&s.MaxRetainedMessages, &s.MaxRetainedBytes, &s.MaxQueuedBytes} {
+				v, n := binary.Uvarint(b)
+				if n <= 0 {
+					return ErrMalformedFrame
+				}
+				*dst = v
+				b = b[n:]
+			}
+			if len(b) != 0 || !s.Valid() {
+				return ErrMalformedFrame
+			}
+		}
 		if t != nil {
 			if t.Scope == scope && !t.Deleted && t.Limits == limits {
 				return true
@@ -243,7 +269,7 @@ func (f *tenantFSM) Restore(rc io.ReadCloser) error {
 	}
 	state := make(map[string]*tenantRecord, len(s.Tenants))
 	for _, e := range s.Tenants {
-		if !e.Scope.Valid() || state[e.Scope.ID] != nil || e.Sessions.Owners == nil || e.Deleted && (e.Suspended || len(e.Sessions.Owners) > 0) {
+		if !e.Scope.Valid() || !e.Limits.Storage.Valid() || state[e.Scope.ID] != nil || e.Sessions.Owners == nil || e.Deleted && (e.Suspended || len(e.Sessions.Owners) > 0) {
 			return ErrMalformedFrame
 		}
 		t := f.record(e.tenantStatus)

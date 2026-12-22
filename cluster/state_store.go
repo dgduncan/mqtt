@@ -11,6 +11,7 @@ import (
 	"time"
 
 	mqtt "github.com/dgduncan/mqtt/v3"
+	"github.com/dgduncan/mqtt/v3/hooks/storage"
 	"github.com/dgduncan/mqtt/v3/packets"
 	"github.com/go-redis/redis/v8"
 	"github.com/hashicorp/raft"
@@ -102,11 +103,26 @@ func (c *Cluster) retryCheckpoints() bool {
 		return false
 	}
 	c.storeFailed.Store(false)
+	c.pendingReleases.Range(func(k, v any) bool {
+		id, epoch := k.(string), v.(uint64)
+		if c.removeCheckpoint(id, epoch) {
+			go c.release(id, epoch)
+		}
+		return !c.storeFailed.Load()
+	})
 	for _, cl := range c.server.Clients.GetAll() {
-		c.checkpoint(cl, false)
+		c.saveCheckpoint(cl, false, true)
 		if c.storeFailed.Load() {
 			return false
 		}
+	}
+	if c.storageLimits().RetainedLimited() {
+		// A lost response may have committed the value without installing
+		// it locally. The shared version is authoritative on retry.
+		if err := c.recoverRetained(ctx); err != nil {
+			c.recordStoreError(err)
+		}
+		return !c.storeFailed.Load()
 	}
 	c.retainMu.Lock()
 	defer c.retainMu.Unlock()
@@ -123,21 +139,40 @@ func (c *Cluster) retryCheckpoints() bool {
 	return !c.storeFailed.Load()
 }
 
-// checkpoint serializes mutations of one client's snapshot. Metadata is
-// captured only during establishment, adoption and disconnect on its owner.
-func (c *Cluster) checkpoint(cl *mqtt.Client, refresh bool) {
+// The session index can change while waiting for an in-progress write.
+// Only the current owner may change persistent state or its in-memory queue.
+func (c *Cluster) lockSession(cl *mqtt.Client) *session {
 	if c.opts.StateStore == nil || c.namespace == nil || cl.Net.Inline || cl.IsTakenOver() {
-		return
+		return nil
 	}
 	e := c.sessions.forClient(cl)
 	if e == nil || e.epoch.Load() == 0 {
-		return
+		return nil
 	}
 	e.persistMu.Lock()
-	defer e.persistMu.Unlock()
 	if c.sessions.forClient(cl) != e || cl.IsTakenOver() {
+		e.persistMu.Unlock()
+		return nil
+	}
+	return e
+}
+
+func transientSession(meta *storage.Client) bool {
+	return meta.ProtocolVersion == 5 && meta.Properties.SessionExpiryInterval == 0 || meta.ProtocolVersion < 5 && meta.Clean
+}
+
+func (c *Cluster) checkpoint(cl *mqtt.Client, refresh bool) {
+	c.saveCheckpoint(cl, refresh, false)
+}
+
+// Rebuild the list only on initial ownership and when reconciling an
+// ambiguous store response. Ordinary metadata writes do not read inflight.
+func (c *Cluster) saveCheckpoint(cl *mqtt.Client, refresh, repair bool) {
+	e := c.lockSession(cl)
+	if e == nil {
 		return
 	}
+	defer e.persistMu.Unlock()
 	if refresh {
 		meta := cl.SessionMetadata()
 		e.metadata = &meta
@@ -145,35 +180,141 @@ func (c *Cluster) checkpoint(cl *mqtt.Client, refresh bool) {
 	if e.metadata == nil {
 		return
 	}
-	meta := *e.metadata
-	if meta.ProtocolVersion == 5 && meta.Properties.SessionExpiryInterval == 0 || meta.ProtocolVersion < 5 && meta.Clean {
+	transient := transientSession(e.metadata)
+	limit := c.storageLimits().MaxQueuedBytes
+	if transient && limit == 0 {
 		return
 	}
-	state := sessionState{Scope: &c.scope, Client: meta}
-	state.Subscriptions, state.Inflight = cl.SessionMessages()
+	state := sessionState{Scope: &c.scope, Client: *e.metadata}
+	op := "meta"
+	if !e.stored {
+		op = "claim"
+	} else if repair {
+		op = "repair"
+	}
+	if limit == 0 || op != "meta" {
+		state.Subscriptions, state.Inflight = cl.SessionMessages()
+	} else {
+		if transient {
+			return
+		}
+		state.Subscriptions = cl.SessionSubscriptions()
+	}
 	cp := sessionCheckpoint{Owner: owner{Node: c.Name(), Epoch: e.epoch.Load()}, State: state}
 	if pk, ok := c.server.DelayedWill(cl.ID); ok {
 		cp.State.DelayedWill = &pk
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), c.opts.WriteTimeout)
 	defer cancel()
-	c.recordStoreError(c.opts.StateStore.write(ctx, c.scope, "s"+cl.ID, fmt.Sprintf("%020d", cp.Owner.Epoch), cp))
+	if limit == 0 {
+		c.recordStoreError(c.opts.StateStore.write(ctx, c.scope, "s"+cl.ID, fmt.Sprintf("%020d", cp.Owner.Epoch), cp))
+		return
+	}
+	ok, err := c.opts.StateStore.saveQueue(ctx, c.scope, cp, limit, op, transient)
+	if err != nil {
+		c.recordStoreError(err)
+		return
+	}
+	if ok {
+		e.stored = true
+	}
 }
 
-func (c *Cluster) removeCheckpoint(id string, epoch uint64) {
-	if c.opts.StateStore == nil {
+// StoreInflight commits only the proposed packet before it can be replayed.
+// After a refusal the next attempt checks capacity without sending a payload.
+// Successful probes still require the normal atomic compare-and-write.
+func (c *Cluster) StoreInflight(cl *mqtt.Client, pk packets.Packet, pending bool) (added, allowed bool) {
+	e := c.lockSession(cl)
+	if e == nil {
+		return
+	}
+	defer e.persistMu.Unlock()
+	if !e.stored || e.metadata == nil {
+		return
+	}
+	m := cl.InflightMessage(pk)
+	ctx, cancel := context.WithTimeout(context.Background(), c.opts.WriteTimeout)
+	defer cancel()
+	ok, err := c.opts.StateStore.putPacket(ctx, c.scope, e.epoch.Load(), c.storageLimits().MaxQueuedBytes, &m, transientSession(e.metadata), e.queueFull)
+	if errors.Is(err, ErrNamespaceQuota) {
+		e.queueFull = true
+		c.namespace.StorageRefused()
+		return
+	}
+	if err != nil {
+		c.recordStoreError(err)
+		return
+	}
+	if !ok {
+		return
+	}
+	e.queueFull = false
+	if pending {
+		return cl.State.Inflight.SetPending(pk), true
+	}
+	return cl.State.Inflight.Set(pk), true
+}
+
+func (c *Cluster) completeInflight(cl *mqtt.Client, pid uint16) {
+	if c.storageLimits().MaxQueuedBytes == 0 {
+		c.checkpoint(cl, false)
+		return
+	}
+	e := c.lockSession(cl)
+	if e == nil {
+		return
+	}
+	defer e.persistMu.Unlock()
+	if !e.stored {
+		return
+	}
+	// Completion hooks run after deletion from memory. A delayed hook for
+	// an old use of this packet ID cannot delete a newly admitted packet.
+	if _, present := cl.State.Inflight.Get(pid); present {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), c.opts.WriteTimeout)
 	defer cancel()
+	_, err := c.opts.StateStore.removePacket(ctx, c.scope, cl.ID, e.epoch.Load(), pid)
+	c.recordStoreError(err)
+}
+
+func (c *Cluster) removeCheckpoint(id string, epoch uint64) bool {
+	if c.opts.StateStore == nil {
+		return true
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), c.opts.WriteTimeout)
+	defer cancel()
+	if limit := c.storageLimits().MaxQueuedBytes; limit != 0 {
+		_, err := c.opts.StateStore.runQueue(ctx, c.scope, saveSession, "s"+id, fmt.Sprintf("%020d", epoch), "release", limit, "")
+		if err != nil {
+			// Keep the Raft owner until removal succeeds, so a broker
+			// restart can still find the debt of an expired session.
+			c.pendingReleases.Store(id, epoch)
+			c.recordStoreError(err)
+		} else {
+			c.pendingReleases.CompareAndDelete(id, epoch)
+		}
+		return err == nil
+	}
 	c.recordStoreError(c.opts.StateStore.write(ctx, c.scope, "s"+id, fmt.Sprintf("%020d", epoch), nil))
+	return true
 }
 
 func (c *Cluster) OnQosPublish(cl *mqtt.Client, _ packets.Packet, _ int64, _ int) {
-	c.checkpoint(cl, false)
+	// Capped packets were already committed by StoreInflight.
+	if c.storageLimits().MaxQueuedBytes == 0 {
+		c.checkpoint(cl, false)
+	}
 }
-func (c *Cluster) OnQosComplete(cl *mqtt.Client, _ packets.Packet) { c.checkpoint(cl, false) }
-func (c *Cluster) OnQosDropped(cl *mqtt.Client, _ packets.Packet)  { c.checkpoint(cl, false) }
+
+func (c *Cluster) OnQosComplete(cl *mqtt.Client, pk packets.Packet) {
+	c.completeInflight(cl, pk.PacketID)
+}
+
+func (c *Cluster) OnQosDropped(cl *mqtt.Client, pk packets.Packet) {
+	c.completeInflight(cl, pk.PacketID)
+}
 
 func (c *Cluster) storeRetained(v retainVersion, deleted bool, pk packets.Packet) {
 	if c.opts.StateStore == nil || c.namespace == nil {
@@ -191,16 +332,24 @@ func (c *Cluster) readCheckpoint(ctx context.Context, id string, o owner) (*sess
 	if s == nil {
 		return nil, nil
 	}
-	raw, err := s.db.HGet(ctx, s.key(c.scope), "s"+id).Bytes()
-	if errors.Is(err, redis.Nil) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
 	var cp sessionCheckpoint
-	if err := json.Unmarshal(raw, &cp); err != nil {
-		return nil, err
+	if c.storageLimits().MaxQueuedBytes > 0 {
+		snapshot, err := s.loadQueue(ctx, c.scope, id, o.Epoch)
+		if err != nil || snapshot == nil {
+			return nil, err
+		}
+		cp = *snapshot
+	} else {
+		raw, err := s.db.HGet(ctx, s.key(c.scope), "s"+id).Bytes()
+		if errors.Is(err, redis.Nil) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal(raw, &cp); err != nil {
+			return nil, err
+		}
 	}
 	if !c.validSession(id, &cp.State) {
 		return nil, ErrMalformedFrame
@@ -223,6 +372,16 @@ func (c *Cluster) readCheckpoint(ctx context.Context, id string, o owner) (*sess
 // field must agree with the requested scope and topic before installation.
 func (c *Cluster) recoverRetained(ctx context.Context) error {
 	s := c.opts.StateStore
+	prefix := "r"
+	if c.storageLimits().RetainedLimited() {
+		prefix = "r:"
+		c.retainMu.Lock()
+		err := c.reconcileRetained()
+		c.retainMu.Unlock()
+		if err != nil {
+			return err
+		}
+	}
 	var cursor uint64
 	for {
 		pairs, next, err := s.db.HScan(ctx, s.key(c.scope), cursor, "r*", 128).Result()
@@ -237,10 +396,15 @@ func (c *Cluster) recoverRetained(ctx context.Context) error {
 			if err := json.Unmarshal([]byte(pairs[i+1]), &cp); err != nil {
 				return err
 			}
-			if cp.Scope != c.scope || "r"+cp.Packet.TopicName != pairs[i] || cp.Version.Time <= 0 || cp.Packet.TopicName == "" || !mqtt.IsValidFilter(cp.Packet.TopicName, true) {
+			if cp.Scope != c.scope || prefix+cp.Packet.TopicName != pairs[i] || cp.Version.Time <= 0 || cp.Packet.TopicName == "" || !mqtt.IsValidFilter(cp.Packet.TopicName, true) {
 				return ErrMalformedFrame
 			}
-			if cp.Packet.Expiry > 0 && cp.Packet.Expiry <= time.Now().Unix() {
+			if !cp.Deleted && cp.Packet.Expiry > 0 && cp.Packet.Expiry <= time.Now().Unix() {
+				if c.storageLimits().RetainedLimited() {
+					if _, err := c.commitRetained(cp.Version, cp.Packet, true, "expire"); err != nil {
+						return err
+					}
+				}
 				cp.Deleted = true
 			}
 			c.applyRetained(cp.Version, cp.Deleted, cp.Packet)
@@ -291,6 +455,9 @@ func (c *Cluster) recoverNamespace() error {
 			continue
 		}
 		if cp == nil {
+			if c.storageLimits().MaxQueuedBytes > 0 && !c.removeCheckpoint(id, o.Epoch) {
+				return ErrNamespaceUnavailable
+			}
 			c.release(id, o.Epoch)
 			continue
 		}

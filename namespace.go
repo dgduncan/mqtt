@@ -51,8 +51,9 @@ func (s NamespaceScope) Valid() bool {
 
 // NamespaceLimits are shared across the Raft group. Zero means unlimited.
 type NamespaceLimits struct {
-	MaxClients  uint64 `json:"max_clients,omitempty"`
-	MaxSessions uint64 `json:"max_sessions,omitempty"`
+	MaxClients  uint64        `json:"max_clients,omitempty"`
+	MaxSessions uint64        `json:"max_sessions,omitempty"`
+	Storage     StorageLimits `json:"storage,omitzero"`
 }
 
 // NamespaceCoordinator supplies a private hook per broker view. Only the
@@ -116,6 +117,14 @@ func (s *Server) RegisterNamespaceWithHook(scope NamespaceScope, acl NamespaceAC
 	if !scope.Valid() || hook == nil || hook.Scope() != scope {
 		return nil, ErrNamespaceInvalid
 	}
+	if provider, ok := hook.(interface{ NamespaceStorageLimits() StorageLimits }); ok {
+		if storage := provider.NamespaceStorageLimits(); storage != (StorageLimits{}) {
+			if limits.Storage != (StorageLimits{}) && limits.Storage != storage {
+				return nil, ErrNamespaceInvalid
+			}
+			limits.Storage = storage
+		}
+	}
 	return s.registerNamespace(scope, acl, limits, hook)
 }
 
@@ -125,7 +134,7 @@ func (s *Server) registerNamespace(scope NamespaceScope, acl NamespaceACL, limit
 	if r == nil {
 		return nil, ErrNamespaceDisabled
 	}
-	if id == "" || !utf8.ValidString(id) || acl == nil {
+	if id == "" || !utf8.ValidString(id) || acl == nil || !limits.Storage.Valid() {
 		return nil, ErrNamespaceInvalid
 	}
 
@@ -172,7 +181,7 @@ func (s *Server) registerNamespace(scope NamespaceScope, acl NamespaceACL, limit
 		v.inlineClient = v.NewClient(nil, LocalListener, InlineClientId, true)
 	}
 	if r.coordinator != nil {
-		if err := v.AddHook(r.coordinator.BindNamespace(n, v), nil); err != nil {
+		if err := v.bindCoordinator(r.coordinator); err != nil {
 			r.coordinator.UnbindNamespace(n)
 			v.hooks.Stop()
 			return nil, err
@@ -207,13 +216,16 @@ func (s *Server) attachCoordinator(h Hook, config any) error {
 		if n.view == nil || len(n.connections) != 0 || n.view.Clients.Len() != 0 {
 			return ErrNamespaceHooks
 		}
+		if n.limits.Storage != (StorageLimits{}) && !supportsStorage(c) {
+			return ErrNamespaceStorage
+		}
 	}
 	if err := s.installHook(h, config); err != nil {
 		return err
 	}
 	r.coordinator = c
 	for _, n := range r.active {
-		if err := n.view.AddHook(c.BindNamespace(n, n.view), nil); err != nil {
+		if err := n.view.bindCoordinator(c); err != nil {
 			return err
 		}
 	}
@@ -237,7 +249,7 @@ func (n *Namespace) acquire() (*Server, error) {
 	if r.closed || r.active[n.id] != n || n.view == nil {
 		return nil, ErrNamespaceClosed
 	}
-	if r.coordinator != nil && !r.coordinator.NamespaceReady(n.Scope()) {
+	if !n.storageReady() || r.coordinator != nil && !r.coordinator.NamespaceReady(n.Scope()) {
 		return nil, packets.ErrServerUnavailable
 	}
 	n.users.Add(1)
@@ -429,7 +441,7 @@ func (s *Server) bindNamespace(cl *Client, pk packets.Packet) (*Server, packets.
 	if r.closed || r.active[n.id] != n || n.view == nil {
 		return nil, packets.ErrBadUsernameOrPassword
 	}
-	if r.coordinator != nil && !r.coordinator.NamespaceReady(n.Scope()) {
+	if !n.storageReady() || r.coordinator != nil && !r.coordinator.NamespaceReady(n.Scope()) {
 		return nil, packets.ErrServerUnavailable
 	}
 	if atomic.LoadInt64(&s.Info.ClientsConnected) >= s.Options.Capabilities.MaximumClients {

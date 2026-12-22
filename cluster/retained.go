@@ -5,13 +5,17 @@
 package cluster
 
 import (
+	"context"
 	"encoding/binary"
+	"errors"
+	"fmt"
 	"strings"
 	"sync/atomic"
 	"time"
 
 	mqtt "github.com/dgduncan/mqtt/v3"
 	"github.com/dgduncan/mqtt/v3/packets"
+	"github.com/go-redis/redis/v8"
 )
 
 const (
@@ -113,24 +117,48 @@ func decodeRetained(b []byte) (v retainVersion, deleted bool, pk packets.Packet,
 
 // OnRetainMessage replicates a retained message published to this node.
 func (c *Cluster) OnRetainMessage(cl *mqtt.Client, pk packets.Packet, r int64) {
-	if strings.HasPrefix(pk.TopicName, mqtt.SysPrefix) {
-		return
-	}
+	c.StoreRetained(pk)
+}
 
-	v := retainVersion{Time: nextRetainTime(&c.retainClock), Node: c.opts.NodeName}
-	deleted := len(pk.Payload) == 0
+// StoreRetained commits a limited write once, on its originating member.
+// No replica or local subscriber can see a quota-refused value.
+func (c *Cluster) StoreRetained(pk packets.Packet) bool {
+	if strings.HasPrefix(pk.TopicName, mqtt.SysPrefix) {
+		return true
+	}
 
 	c.retainMu.Lock()
 	defer c.retainMu.Unlock()
 
-	c.retained[pk.TopicName] = retainEntry{version: v, deleted: deleted, at: time.Now()}
-
-	// The server has already retained the message, but a change from another node may
-	// have replaced it since, so make sure the local message matches the recorded version.
+	v := retainVersion{Time: nextRetainTime(&c.retainClock), Node: c.opts.NodeName}
+	deleted := len(pk.Payload) == 0
+	if c.storageLimits().RetainedLimited() {
+		stored, err := c.commitRetained(v, pk, deleted, "retain")
+		if errors.Is(err, ErrNamespaceQuota) {
+			c.namespace.StorageRefused()
+			return false
+		}
+		if err != nil {
+			c.recordStoreError(err)
+			return false
+		}
+		if !stored {
+			return false
+		}
+	}
+	c.noteRetained(pk.TopicName, v, deleted)
+	// Limited namespaces install the committed packet here for the first
+	// time. Other views reassert the value matching the recorded version.
 	c.server.Topics.RetainMessage(pk.Copy(false))
 	c.countRetained()
-	c.storeRetained(v, deleted, pk)
+	if !c.storageLimits().RetainedLimited() {
+		c.storeRetained(v, deleted, pk)
+	}
+	c.broadcastRetained(v, deleted, pk)
+	return true
+}
 
+func (c *Cluster) broadcastRetained(v retainVersion, deleted bool, pk packets.Packet) {
 	frame, err := encodeRetained(v, deleted, pk)
 	if err != nil {
 		c.log.Warn("failed to encode retained message", "error", err, "topic", pk.TopicName)
@@ -160,7 +188,28 @@ func (c *Cluster) applyRetained(v retainVersion, deleted bool, pk packets.Packet
 	defer c.retainMu.Unlock()
 
 	cur, ok := c.retained[pk.TopicName]
-	if !ok {
+	if c.storageLimits().RetainedLimited() && c.ready.Load() {
+		// A delayed frame or a joining peer's snapshot cannot resurrect an
+		// uncharged record. The origin already committed the version.
+		db := c.opts.StateStore
+		ctx, cancel := context.WithTimeout(context.Background(), c.opts.WriteTimeout)
+		defer cancel()
+		stamp, err := db.db.HGet(ctx, db.key(c.scope), "vr:"+pk.TopicName).Result()
+		switch {
+		case errors.Is(err, redis.Nil):
+			c.forgetRetained(pk.TopicName)
+			return deleted
+		case err != nil:
+			c.recordStoreError(err)
+			return false
+		case deleted || stamp != retainStamp(v):
+			c.metrics.retainedIgnored.Add(1)
+			return false
+		}
+		// The store may now contain a freshly created topic with an older
+		// wall clock than the deleted value this peer last observed.
+		ok = false
+	} else if !ok {
 		if existing, has := c.server.Topics.Retained.Get(pk.TopicName); has {
 			cur, ok = retainEntry{version: storedVersion(existing)}, true
 		}
@@ -171,17 +220,107 @@ func (c *Cluster) applyRetained(v retainVersion, deleted bool, pk packets.Packet
 		return false
 	}
 	c.metrics.retainedApplied.Add(1)
+	if v.Time > c.retainClock.Load() {
+		c.retainClock.Store(v.Time)
+	}
 
-	c.retained[pk.TopicName] = retainEntry{version: v, deleted: deleted, at: time.Now()}
+	c.noteRetained(pk.TopicName, v, deleted)
 	if deleted {
 		pk.Payload = nil
 	}
 	c.server.Topics.RetainMessage(pk)
 	c.countRetained()
-	if c.ready.Load() {
+	if c.ready.Load() && !c.storageLimits().RetainedLimited() {
 		c.storeRetained(v, deleted, pk)
 	}
 	return true
+}
+
+func retainStamp(v retainVersion) string { return fmt.Sprintf("%020d%s", v.Time, v.Node) }
+
+// The shared version check replaces per-topic tombstones for limited views.
+// All local index changes are serialized by retainMu.
+func (c *Cluster) noteRetained(topic string, v retainVersion, deleted bool) {
+	if deleted && c.storageLimits().RetainedLimited() {
+		delete(c.retained, topic)
+		return
+	}
+	c.retained[topic] = retainEntry{version: v, deleted: deleted, at: time.Now()}
+}
+
+func (c *Cluster) forgetRetained(topic string) {
+	delete(c.retained, topic)
+	c.server.Topics.RetainMessage(packets.Packet{TopicName: topic})
+	c.countRetained()
+}
+
+// Reconcile missed deletes before advertising a snapshot or recovering
+// from a store outage. Only inspect topics currently held on this member.
+func (c *Cluster) reconcileRetained() error {
+	if !c.storageLimits().RetainedLimited() || len(c.retained) == 0 {
+		return nil
+	}
+	fields := make([]string, 0, len(c.retained))
+	for topic := range c.retained {
+		fields = append(fields, "vr:"+topic)
+	}
+	db := c.opts.StateStore
+	ctx, cancel := context.WithTimeout(context.Background(), c.opts.WriteTimeout)
+	defer cancel()
+	for len(fields) > 0 {
+		n := min(len(fields), 128)
+		versions, err := db.db.HMGet(ctx, db.key(c.scope), fields[:n]...).Result()
+		if err != nil {
+			return err
+		}
+		for i, v := range versions {
+			topic := fields[i][3:]
+			if v != retainStamp(c.retained[topic].version) {
+				c.forgetRetained(topic)
+			}
+		}
+		fields = fields[n:]
+	}
+	return nil
+}
+
+func (c *Cluster) commitRetained(v retainVersion, pk packets.Packet, deleted bool, op string) (bool, error) {
+	l := c.storageLimits()
+	var size int64
+	if deleted {
+		pk = packets.Packet{TopicName: pk.TopicName}
+	} else {
+		size = packetStorageBytes(pk)
+	}
+	cp := retainedCheckpoint{c.scope, v, deleted, pk}
+	ctx, cancel := context.WithTimeout(context.Background(), c.opts.WriteTimeout)
+	defer cancel()
+	return c.opts.StateStore.commit(ctx, c.scope, "r:"+pk.TopicName, retainStamp(v), op, cp, size, l.MaxRetainedBytes, l.MaxRetainedMessages)
+}
+
+// ExpireRetained rechecks the current packet under the replication lock.
+// The version comparison prevents a late sweep from removing a newer write.
+func (c *Cluster) ExpireRetained(topic string, now int64) {
+	c.retainMu.Lock()
+	defer c.retainMu.Unlock()
+	pk, ok := c.server.Topics.Retained.Get(topic)
+	entry, tracked := c.retained[topic]
+	if !ok || !tracked || entry.deleted {
+		return
+	}
+	maxAge := c.server.Options.Capabilities.MaximumMessageExpiryInterval
+	if !(pk.ProtocolVersion == 5 && pk.Expiry > 0 && pk.Expiry < now || maxAge > 0 && now-pk.Created > maxAge) {
+		return
+	}
+	applied, err := c.commitRetained(entry.version, pk, true, "expire")
+	if err != nil {
+		c.recordStoreError(err)
+		return
+	}
+	c.forgetRetained(topic)
+	if applied {
+		c.broadcastRetained(entry.version, true, pk)
+	}
 }
 
 // countRetained updates the server's retained message count. c.retainMu must be held.
@@ -193,6 +332,10 @@ func (c *Cluster) countRetained() {
 func (c *Cluster) retainedSnapshot() [][]byte {
 	c.retainMu.Lock()
 	defer c.retainMu.Unlock()
+	if err := c.reconcileRetained(); err != nil {
+		c.recordStoreError(err)
+		return nil
+	}
 
 	var frames [][]byte
 	for topic, pk := range c.server.Topics.Retained.GetAll() {

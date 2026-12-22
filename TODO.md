@@ -30,10 +30,13 @@ The embedding application supplies plan thresholds and customer messaging.
       restarts, store outages and isolation between identical client IDs.
 - [x] Evict idle connections independently of keepalive pings. Exercise
       a live subscriber, a stalled subscriber and an idle device together.
-- [ ] Enforce retained count, retained bytes and offline queue bytes across
-      members. Test concurrent writes to the last slot, retained overwrite,
-      session transfers, recovery and capacity release on deletion or expiry.
-      Existing replay tests cover correctness of delivery and metering only.
+- [x] Enforce [retained count, retained bytes and queued QoS bytes](hooks/tenant/README.md#distributed-storage-limits)
+      across members. [Storage tests](cluster/storage_limits_test.go) cover
+      competing writes, replacements, migration, recovery, stale replicas,
+      store outages and capacity release on deletion, acknowledgement or expiry.
+- [x] Persist [capped QoS queues incrementally](cluster/MULTITENANCY.md#incremental-offline-queues).
+      [Regression tests](cluster/queue_store_test.go) cover bounded write size,
+      retries, replay order, ownership changes and upgrade from embedded queues.
 
 ### P1 — Connection and delivery pressure
 
@@ -52,6 +55,8 @@ The embedding application supplies plan thresholds and customer messaging.
 - [ ] Keep the p99 delivery latency increase below 10% for every healthy
       namespace. Repeat on dedicated nodes with longer samples and alternating
       phase order to distinguish host variance from broker contention.
+      In [the two longer full-queue comparisons](benchmark-results/2026-12-21-incremental-queues/REPORT.md#longer-latency-check),
+      one of 18 per-tenant comparisons exceeded the target.
 
 ### P2 — Adaptive limits
 

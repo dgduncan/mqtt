@@ -218,18 +218,19 @@ type Cluster struct {
 
 	remote *remoteRoutes
 
-	registry    *registry
-	sessions    *sessions
-	retainMu    sync.Mutex
-	retained    map[string]retainEntry
-	retainClock atomic.Int64
-	namespace   *mqtt.Namespace
-	attached    atomic.Bool
-	localDrain  atomic.Bool // refuse this namespace on this member only
-	ready       atomic.Bool
-	storeFailed atomic.Bool
-	recovered   atomic.Bool
-	scope       mqtt.NamespaceScope
+	registry        *registry
+	sessions        *sessions
+	retainMu        sync.Mutex
+	retained        map[string]retainEntry
+	retainClock     atomic.Int64
+	namespace       *mqtt.Namespace
+	attached        atomic.Bool
+	localDrain      atomic.Bool // refuse this namespace on this member only
+	ready           atomic.Bool
+	storeFailed     atomic.Bool
+	pendingReleases sync.Map // client ID -> epoch, for retry after a storage outage
+	recovered       atomic.Bool
+	scope           mqtt.NamespaceScope
 	*clusterCore
 }
 

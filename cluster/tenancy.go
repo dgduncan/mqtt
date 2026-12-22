@@ -5,7 +5,6 @@ package cluster
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"errors"
 	"sync/atomic"
 	"time"
@@ -22,6 +21,8 @@ var (
 
 // NamespaceServer identifies the only broker this coordinator may attach to.
 func (c *Cluster) NamespaceServer() *mqtt.Server { return c.server }
+
+func (c *Cluster) HasStateStore() bool { return c.opts.StateStore != nil }
 
 // BindNamespace gives the broker a scoped hook. No listeners, workers, peer
 // queues or Raft groups are allocated here. clusterCore is shared by all views.
@@ -256,8 +257,7 @@ func (c *Cluster) syncNamespaces() {
 	for _, v := range c.partitions() {
 		status, ok := c.tenants.status(v.scope)
 		if !ok && c.raft.State() == raft.Leader {
-			cmd := binary.AppendUvarint([]byte{cmdOpen}, v.namespace.Limits().MaxClients)
-			cmd = binary.AppendUvarint(cmd, v.namespace.Limits().MaxSessions)
+			cmd := encodeNamespaceOpen(v.namespace.Limits())
 			ctx, cancel := context.WithTimeout(context.Background(), c.opts.ClaimTimeout)
 			_, err := v.applyLocal(ctx, cmd)
 			cancel()

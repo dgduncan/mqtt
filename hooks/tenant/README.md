@@ -66,6 +66,62 @@ following checks.
 Zero disables a rate or subscription limit. Omit the allowance for an
 uncapped tenant. A configured allowance of zero bytes blocks new publishes.
 
+## Distributed storage limits
+
+Register the following example on each member of a cluster backed by the
+same `cluster.StateStore`. The three ceilings apply once to a namespace
+generation across all members. A zero value disables that ceiling.
+
+```go
+limits := mqtt.NamespaceLimits{MaxClients: 100, MaxSessions: 200}
+opts.Storage = &tenant.StorageLimits{
+    MaxRetainedMessages: 1_000,
+    MaxRetainedBytes:    10 << 20,
+    MaxQueuedBytes:      16 << 20,
+}
+ns, usage, err := tenant.Register(server, scope, acl, limits, opts)
+if err != nil {
+    return err
+}
+```
+
+Supply the storage settings through `Options.Storage` or directly through
+`mqtt.NamespaceLimits.Storage`. Conflicting values fail registration.
+The coordinator needs a shared state store even if a usage ledger is
+already configured. Raft records the limits at registration. Configure
+all members identically before activating a new namespace. There is no
+live quota change or import of older generations.
+
+The broker checks the budget and writes the record in one atomic Valkey
+operation. This works independently of the monthly usage sync interval
+and the traffic guard's observation mode.
+
+- A retained topic counts once across replicas. Overwriting a topic
+  replaces its previous charge. When a retained write cannot fit,
+  subscribers still get the live publication and the previous retained
+  value stays in place. Empty retained payloads and expiry release space.
+  The broker checks retained wills when it publishes them.
+- Queued storage covers outstanding QoS deliveries, including offline
+  copies, and persistent handshake state. Each subscriber copy consumes
+  capacity. The broker declines the newest copy when full. Previously
+  admitted entries stay available for replay. Completing the handshake,
+  expiry and clean starts free space. The session's ownership epoch
+  prevents stale releases after migration.
+- A nonzero `MaxQueuedBytes` enables [incremental queue storage](../../cluster/MULTITENANCY.md#incremental-offline-queues).
+  Ordinary queue changes write one packet at a time. After a refusal
+  the broker checks the next charge before sending another payload.
+  Setting the limit to zero leaves the original snapshot behavior in place.
+- Charges estimate storage using packet metadata, payload, topic, client
+  identifiers and properties. Physical memory, replica copies and database
+  overhead require separate capacity planning. The byte ceilings are
+  independent of metered ingress and egress.
+
+Read the shared totals with `stateStore.StorageUsage(ctx, scope)`. The
+result contains `RetainedMessages`, `RetainedBytes` and `QueuedBytes`.
+Members also report storage refusals through the existing quota and
+dropped-delivery counters. An unavailable store blocks the affected
+namespace until the broker can reconcile it.
+
 ## Reporting and allowances
 
 | API | Meaning |
@@ -218,6 +274,7 @@ one-second maintenance tick.
 
 ```sh
 go test -race ./hooks/tenant
+go test -race -count=1 -run '^Test(StorageLimits|IncrementalQueue)' ./cluster
 go test -race -count=3 -run '^TestDistributedNamespaceUsageHook$' ./cluster
 go test -race -count=1 -run 'Test(DistributedTenantGuard|TenantGuard)' ./cluster
 MQTT_TEST_GUARD_PRESSURE=1 go test -v -count=1 -run '^TestTenantGuardPressure$' ./cluster

@@ -21,6 +21,8 @@ import (
 // session is a client session owned by this node, under a registry claim.
 type session struct {
 	persistMu   sync.Mutex
+	stored      bool // first checkpoint installs the new epoch, guarded by persistMu
+	queueFull   bool // probe quota before encoding the next packet after a refusal, guarded by persistMu
 	metadata    *storage.Client
 	client      *mqtt.Client
 	epoch       atomic.Uint64 // zero until the claim is committed
@@ -195,6 +197,12 @@ func (c *Cluster) OnSessionAdmit(cl *mqtt.Client, pk packets.Packet) error {
 	}
 
 	e := c.sessions.start(cl)
+	if c.storageLimits().MaxQueuedBytes > 0 && e.replaced != nil {
+		// No new insertion can start on the replaced owner. Let any
+		// admission already in progress finish before cloning its queue.
+		e.replaced.persistMu.Lock()
+		e.replaced.persistMu.Unlock()
+	}
 	abort := func() {
 		e.markReady()
 		c.sessions.abandon(cl.ID, e)
@@ -397,8 +405,12 @@ func (c *Cluster) endSession(cl *mqtt.Client) {
 
 	e.markReady()
 	if epoch := e.epoch.Load(); epoch > 0 {
-		c.removeCheckpoint(cl.ID, epoch)
-		go c.release(cl.ID, epoch) // returns when the cluster stops
+		e.persistMu.Lock()
+		released := c.removeCheckpoint(cl.ID, epoch)
+		e.persistMu.Unlock()
+		if released {
+			go c.release(cl.ID, epoch)
+		}
 	}
 }
 
@@ -422,6 +434,12 @@ func (c *Cluster) handleTakeover(id string, epoch uint64, clean bool) (*sessionS
 			c.log.Warn("taking over a session still being admitted", "client", id, "epoch", epoch)
 		}
 		c.sessions.remove(id, e)
+		// Wait for a quota-checked insertion to reach the in-memory queue
+		// before exporting it to the new owner.
+		if c.storageLimits().MaxQueuedBytes > 0 {
+			e.persistMu.Lock()
+			e.persistMu.Unlock()
+		}
 	}
 
 	will, delayed := c.server.DelayedWill(id)

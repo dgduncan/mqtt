@@ -1,0 +1,396 @@
+// SPDX-License-Identifier: MIT
+// Copy to cluster/local_storage_bench_test.go in both source trees.
+// Requires a disposable Valkey. Every subtest uses its own prefix.
+package cluster
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"os"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	mqtt "github.com/dgduncan/mqtt/v3"
+	"github.com/dgduncan/mqtt/v3/hooks/tenant"
+	"github.com/dgduncan/mqtt/v3/packets"
+	"github.com/go-redis/redis/v8"
+	"github.com/rs/xid"
+	"github.com/stretchr/testify/require"
+)
+
+type localScenario struct {
+	name                  string
+	live, retain, offline bool
+	qos                   byte
+	paced, fill           bool
+	size, workers, warm   int
+	batches               []int
+}
+
+func TestLocalStorageBench(t *testing.T) {
+	if os.Getenv("MQTT_TEST_TENANT_VALKEY_ADDR") == "" || os.Getenv("ARM") == "" {
+		t.Skip("requires isolated Valkey and ARM")
+	}
+	for _, sc := range []localScenario{
+		{"paced", true, true, false, 1, true, false, 512, 10, 12, []int{320}},
+		{"qos0", true, false, false, 0, false, false, 512, 10, 150, []int{20000}},
+		{"qos1", true, false, false, 1, false, false, 512, 10, 60, []int{5000}},
+		{"retain", false, true, false, 0, false, false, 512, 10, 60, []int{8000}},
+		{"queue", false, false, true, 1, false, false, 512, 10, 0, []int{64, 192, 256}},
+		{"topicCap", false, true, false, 0, false, true, 512, 3, 0, []int{300, 100}},
+		{"bytesCap", false, true, false, 0, false, true, 65536, 3, 0, []int{24, 16}},
+		{"queueCap", false, false, true, 1, false, true, 65536, 3, 0, []int{40, 20, 40}},
+	} {
+		if sc.fill && os.Getenv("ARM") != "on" {
+			if sc.offline {
+				sc.batches = sc.batches[:1]
+			} else {
+				continue
+			}
+		}
+		t.Run(sc.name, func(t *testing.T) { sc.run(t) })
+		if t.Failed() {
+			return
+		}
+	}
+}
+
+type localPair struct {
+	pub, sub     *client
+	src          *sharedNode
+	scope        mqtt.NamespaceScope
+	id           int
+	topic, subID string
+	payload      []byte
+}
+
+func (sc localScenario) pair(t *testing.T, nodes []*sharedNode, s mqtt.NamespaceScope, i int) *localPair {
+	j := i % 3
+	p := &localPair{src: nodes[j], scope: s, id: i, topic: "bench/data", subID: "sub", payload: make([]byte, sc.size)}
+	pubID := "pub"
+	if sc.fill {
+		pubID += strconv.Itoa(i)
+		p.subID += strconv.Itoa(i)
+		p.topic += strconv.Itoa(i)
+	}
+	p.pub, _ = p.src.connect(t, s, pubID)
+	if sc.live || sc.offline {
+		dest := p.src
+		if sc.live {
+			dest = nodes[(j+1)%3]
+		}
+		p.sub, _ = dest.connect(t, s, p.subID)
+		p.sub.subscribe(p.topic, sc.qos)
+		if sc.live {
+			require.Eventually(t, func() bool { return len(p.src.view(s).remote.filters(dest.cluster.Name())) == 1 }, waitFor, tick)
+		} else {
+			require.NoError(t, p.sub.conn.Close())
+			require.Eventually(t, func() bool { cl, ok := dest.view(s).server.Clients.Get(p.subID); return ok && cl.Closed() }, waitFor, tick)
+		}
+	}
+	return p
+}
+
+func localInfo(t *testing.T, db *redis.Client) map[string]float64 {
+	raw, err := db.Info(context.Background()).Result()
+	require.NoError(t, err)
+	v := map[string]float64{}
+	for _, line := range strings.Split(raw, "\r\n") {
+		k, n, ok := strings.Cut(line, ":")
+		if ok {
+			v[k], _ = strconv.ParseFloat(n, 64)
+		}
+	}
+	require.Positive(t, v["total_net_input_bytes"])
+	return v
+}
+
+func (sc localScenario) register(t *testing.T, nodes []*sharedNode, s mqtt.NamespaceScope, ledger *tenant.Ledger, on bool) []*tenant.Hook {
+	limits := mqtt.NamespaceLimits{MaxClients: 100, MaxSessions: 200}
+	if on {
+		// Build exactly the same source on the parent, without referencing newer Go fields.
+		require.NoError(t, json.Unmarshal([]byte(`{"storage":{"max_retained_messages":1000,"max_retained_bytes":10485760,"max_queued_bytes":16777216}}`), &limits))
+		b, _ := json.Marshal(limits)
+		require.Contains(t, string(b), "16777216")
+	}
+	var hooks []*tenant.Hook
+	for i, n := range nodes {
+		o := tenant.Options{Members: 3, MemberIndex: i, MaxSubscriptions: 100}
+		if sc.paced {
+			o.PublishRatePerSecond = 50
+			o.TenantPublishRatePerSecond = 500
+			o.Ledger = ledger
+			now := time.Now().UTC()
+			o.Allowance = &tenant.Allowance{PeriodStart: time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC), Revision: 1, BytesOutLimit: 1000000000}
+			o.Guardrails = &tenant.Guardrails{
+				Mode: tenant.Enforce, ReportPerSecond: 100, SustainedPerSecond: 200, ConsecutiveSeconds: 3, ImmediatePerSecond: 1000,
+				ClientBytes: tenant.Rate{PerSecond: 2 << 20, Burst: 8 << 20}, TenantBytes: tenant.Rate{PerSecond: 10 << 20, Burst: 32 << 20},
+				ClientConnects: tenant.Rate{PerSecond: 0.5, Burst: 5}, TenantConnects: tenant.Rate{PerSecond: 20, Burst: 100},
+				Cooldowns: []time.Duration{5 * time.Second, 30 * time.Second, 2 * time.Minute, 10 * time.Minute, 30 * time.Minute}, ResetAfter: 30 * time.Minute,
+			}
+		}
+		ns, h, err := tenant.Register(n.server, s, func(_ mqtt.NamespaceIdentity, _, _ string, _ bool) bool { return true }, limits, o)
+		require.NoError(t, err)
+		if sc.paced {
+			_, err = h.Sync(context.Background())
+			require.NoError(t, err)
+		}
+		n.credentials.Store(s.ID, ns)
+		hooks = append(hooks, h)
+	}
+	return hooks
+}
+
+func (sc localScenario) send(p *localPair, seq int) (time.Duration, error) {
+	topic := p.topic
+	if sc.fill && sc.retain {
+		topic += fmt.Sprintf("/%04d", seq)
+	}
+	binary.BigEndian.PutUint64(p.payload, uint64(p.id)<<32|uint64(seq))
+	pk := packets.Packet{FixedHeader: packets.FixedHeader{Type: packets.Publish, Qos: sc.qos, Retain: sc.retain}, ProtocolVersion: 5, TopicName: topic, Payload: p.payload}
+	if sc.qos > 0 {
+		pk.PacketID = p.pub.nextID()
+	}
+	var buf bytes.Buffer
+	if err := pk.PublishEncode(&buf); err != nil {
+		return 0, err
+	}
+	// PUBACK precedes fanout. PINGRESP is a barrier after local queuing.
+	if !sc.live && sc.qos == 0 {
+		buf.Write([]byte{0xc0, 0})
+	}
+	start := time.Now()
+	p.pub.write(buf.Bytes())
+	if sc.qos > 0 {
+		ack, ok := p.pub.read(waitFor)
+		if !ok || ack.FixedHeader.Type != packets.Puback || ack.PacketID != pk.PacketID || ack.ReasonCode >= 128 {
+			return 0, fmt.Errorf("bad PUBACK %t %v", ok, ack)
+		}
+	}
+	if !sc.live {
+		if sc.qos > 0 {
+			p.pub.write([]byte{0xc0, 0})
+		}
+		reply, ok := p.pub.read(waitFor)
+		if !ok || reply.FixedHeader.Type != packets.Pingresp {
+			return 0, fmt.Errorf("missing publisher barrier")
+		}
+		return time.Since(start), nil
+	}
+	got, ok := p.sub.read(waitFor)
+	latency := time.Since(start)
+	if !ok || got.FixedHeader.Type != packets.Publish || got.TopicName != topic || got.FixedHeader.Qos != sc.qos || !bytes.Equal(got.Payload, p.payload) {
+		return 0, fmt.Errorf("wrong delivery worker %d seq %d", p.id, seq)
+	}
+	if sc.qos > 0 {
+		p.sub.write([]byte{0x40, 2, byte(got.PacketID >> 8), byte(got.PacketID), 0xc0, 0})
+		reply, ok := p.sub.read(waitFor)
+		if !ok || reply.FixedHeader.Type != packets.Pingresp {
+			return 0, fmt.Errorf("missing subscriber barrier")
+		}
+	}
+	return latency, nil
+}
+
+func localCounts(hooks []*tenant.Hook) (in, rejected, dropped int64) {
+	for _, h := range hooks {
+		c := h.Snapshot()
+		in += c.PublishIn
+		rejected += c.Rejected
+		dropped += c.Dropped
+	}
+	return
+}
+
+func localPercentile(samples []time.Duration, p int) float64 {
+	return float64(samples[(len(samples)*p+99)/100-1]) / 1e3
+}
+
+func (sc localScenario) run(t *testing.T) {
+	arm := os.Getenv("ARM")
+	on := arm == "on"
+	ctx := context.Background()
+	db := redis.NewClient(&redis.Options{Addr: os.Getenv("MQTT_TEST_TENANT_VALKEY_ADDR")})
+	t.Cleanup(func() { _ = db.Close() })
+	store, err := NewStateStore(db, "local-"+xid.New().String())
+	require.NoError(t, err)
+	nodes := sharedGroupWithStore(t, mqtt.NamespaceLimits{}, store)
+	ledger := guardLedger(t)
+	var pairs []*localPair
+	var hooks []*tenant.Hook
+	var scopes []mqtt.NamespaceScope
+	for i := range sc.workers {
+		if !sc.fill || i == 0 {
+			s := mqtt.NamespaceScope{ID: fmt.Sprintf("bench-%02d", i), Generation: 1}
+			scopes = append(scopes, s)
+			hooks = append(hooks, sc.register(t, nodes, s, ledger, on)...)
+		}
+	}
+	require.Eventually(t, func() bool {
+		for _, s := range scopes {
+			for _, n := range nodes {
+				if !n.cluster.NamespaceReady(s) {
+					return false
+				}
+			}
+		}
+		return true
+	}, waitFor, tick)
+	for i := range sc.workers {
+		pairs = append(pairs, sc.pair(t, nodes, scopes[i%len(scopes)], i))
+	}
+	offset := 0
+	batches := sc.batches
+	if sc.warm > 0 {
+		batches = append([]int{sc.warm}, batches...)
+	}
+	for _, count := range batches {
+		warm := offset == 0 && sc.warm > 0
+		samples := make([]time.Duration, count*len(pairs))
+		before := localInfo(t, db)
+		var m0, m1 runtime.MemStats
+		runtime.ReadMemStats(&m0)
+		start := time.Now()
+		var wg sync.WaitGroup
+		for i, p := range pairs {
+			wg.Go(func() {
+				for j := range count {
+					if sc.paced {
+						time.Sleep(time.Until(start.Add(time.Duration(10*j+i+1) * 2500 * time.Microsecond)))
+					}
+					d, err := sc.send(p, offset+j)
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					samples[i*count+j] = d
+				}
+			})
+		}
+		wg.Wait()
+		elapsed := time.Since(start)
+		if t.Failed() {
+			return
+		}
+		runtime.ReadMemStats(&m1)
+		after := localInfo(t, db)
+		offset += count
+		attempts := offset * len(pairs)
+		require.Eventually(t, func() bool { in, _, _ := localCounts(hooks); return in == int64(attempts) }, waitFor, time.Millisecond)
+		_, refused, dropped := localCounts(hooks)
+		if !sc.fill || offset == sc.batches[0] {
+			require.Zero(t, refused)
+			require.Zero(t, dropped)
+		} else {
+			require.Positive(t, refused)
+		}
+		if sc.offline {
+			total := 0
+			for _, p := range pairs {
+				cl, ok := p.src.view(p.scope).server.Clients.Get(p.subID)
+				require.True(t, ok)
+				total += cl.State.Inflight.Len()
+			}
+			require.EqualValues(t, attempts, total+int(dropped))
+			require.Equal(t, dropped, refused)
+		} else {
+			require.Zero(t, dropped)
+		}
+		if sc.retain {
+			require.Eventually(t, func() bool {
+				for _, s := range scopes {
+					for _, n := range nodes {
+						index := n.view(s).server.Topics.Retained
+						if sc.fill {
+							if index.Len() != attempts-int(refused) {
+								return false
+							}
+						} else {
+							pk, ok := index.Get("bench/data")
+							if !ok || !bytes.Equal(pk.Payload, pairs[slices.Index(scopes, s)].payload) {
+								return false
+							}
+						}
+					}
+				}
+				return true
+			}, waitFor, 2*time.Millisecond)
+		}
+		var topics, retained, queued int64
+		for _, s := range scopes {
+			for _, n := range nodes {
+				require.False(t, n.view(s).storeFailed.Load())
+				require.True(t, n.cluster.NamespaceReady(s))
+			}
+			if on {
+				usage := func(field string) int64 {
+					v, err := db.HGet(ctx, store.key(s), field).Int64()
+					if err == redis.Nil {
+						return 0
+					}
+					require.NoError(t, err)
+					return v
+				}
+				n, r, q := usage(":topics"), usage(":retained"), usage(":queued")
+				require.LessOrEqual(t, n, int64(1000))
+				require.LessOrEqual(t, r, int64(10<<20))
+				require.LessOrEqual(t, q, int64(16<<20))
+				if sc.offline {
+					require.Positive(t, q)
+				} else {
+					require.Zero(t, q)
+				}
+				if sc.retain {
+					want := 1
+					if sc.fill {
+						want = attempts - int(refused)
+					}
+					require.EqualValues(t, want, n)
+					require.Positive(t, r)
+				} else {
+					require.Zero(t, n)
+					require.Zero(t, r)
+				}
+				topics += n
+				retained += r
+				queued += q
+			}
+		}
+		if warm {
+			continue
+		}
+		var worst float64
+		for i := range pairs {
+			seq := samples[i*count : (i+1)*count]
+			slices.Sort(seq)
+			worst = max(worst, localPercentile(seq, 99))
+		}
+		slices.Sort(samples)
+		delta := func(k string) float64 { return after[k] - before[k] }
+		record := map[string]any{
+			"arm": arm, "round": os.Getenv("ROUND"), "test": sc.name, "workers": len(pairs), "bytes": sc.size,
+			"end": offset, "samples": len(samples), "seconds": elapsed.Seconds(), "rate": float64(len(samples)) / elapsed.Seconds(),
+			"p50_us": localPercentile(samples, 50), "p95_us": localPercentile(samples, 95), "p99_us": localPercentile(samples, 99), "worst_worker_p99_us": worst,
+			"max_us": float64(samples[len(samples)-1]) / 1e3, "above_25ms": len(samples) - sortUnder(samples, 25*time.Millisecond),
+			"valkey_input": delta("total_net_input_bytes"), "valkey_output": delta("total_net_output_bytes"), "valkey_cpu_s": delta("used_cpu_sys") + delta("used_cpu_user"),
+			"alloc": m1.TotalAlloc - m0.TotalAlloc, "gc": m1.NumGC - m0.NumGC,
+			"total_rejected": refused, "total_dropped": dropped, "topics": topics, "retained": retained, "queued": queued,
+		}
+		raw, err := json.Marshal(record)
+		require.NoError(t, err)
+		fmt.Println("RESULT", string(raw))
+	}
+}
+
+func sortUnder(sorted []time.Duration, d time.Duration) int {
+	i, _ := slices.BinarySearch(sorted, d)
+	return i
+}

@@ -1,0 +1,29 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: perf
+spec:
+  automountServiceAccountToken: false
+  restartPolicy: Never
+  activeDeadlineSeconds: 2400
+  terminationGracePeriodSeconds: 2
+  containers:
+  - name: runner
+    image: busybox:1.37.0
+    imagePullPolicy: IfNotPresent
+    command: ["sleep","2400"]
+    env:
+    - name: MQTT_TEST_TENANT_VALKEY_ADDR
+      value: "127.0.0.1:6379"
+    - name: GOMAXPROCS
+      value: "5"
+    resources:
+      requests: {cpu: 250m, memory: 256Mi}
+      limits: {cpu: "5", memory: 1536Mi}
+  - name: store
+    image: valkey/valkey:8-alpine
+    imagePullPolicy: IfNotPresent
+    command: ["valkey-server","--save","","--appendonly","no","--bind","127.0.0.1"]
+    resources:
+      requests: {cpu: 100m, memory: 128Mi}
+      limits: {cpu: "1", memory: 1024Mi}

@@ -145,6 +145,7 @@ type Options struct {
 type Server struct {
 	namespaces   *namespaceRegistry   // shared listener owner, nil in standalone mode
 	namespace    *Namespace           // set only on an internal namespace view
+	storage      NamespaceStorage     // only for views with shared storage limits
 	Options      *Options             // configurable server options
 	Listeners    *listeners.Listeners // listeners are network interfaces which listen for new connections
 	Clients      *Clients             // clients known to the broker
@@ -1042,7 +1043,12 @@ func (s *Server) processAdmittedPublish(cl *Client, pk packets.Packet, reject bo
 				ack := s.buildAck(pk.PacketID, packets.Pubrec, 0, pk.Properties, packets.ErrPacketIdentifierInUse)
 				return cl.WritePacket(ack)
 			}
-			if ok := cl.State.Inflight.Delete(pk.PacketID); ok { // [MQTT-4.3.2-5]
+			if s.queueLimited() && pk.FixedHeader.Qos == 2 {
+				// Protect a pending delivery from being replaced by an
+				// unrelated inbound QoS 2 handshake with the same ID.
+				return s.refusePublish(cl, pk, packets.ErrPacketIdentifierInUse)
+			}
+			if !s.queueLimited() && cl.State.Inflight.Delete(pk.PacketID) { // [MQTT-4.3.2-5]
 				atomic.AddInt64(&s.Info.Inflight, -1)
 			}
 		}
@@ -1077,8 +1083,29 @@ func (s *Server) processAdmittedPublish(cl *Client, pk packets.Packet, reject bo
 		return nil
 	}
 
-	if pk.FixedHeader.Retain { // [MQTT-3.3.1-5] ![MQTT-3.3.1-8]
-		s.retainMessage(cl, pk)
+	// Reserve the QoS 2 handshake before publishing. A QoS 1 PUBACK
+	// is transient and requires no durable storage.
+	var ack packets.Packet
+	if pk.FixedHeader.Qos > 0 && !cl.Net.Inline {
+		if pk.FixedHeader.Qos == 2 {
+			ack = s.buildAck(pk.PacketID, packets.Pubrec, 0, pk.Properties, packets.CodeSuccess)
+		} else {
+			ack = s.buildAck(pk.PacketID, packets.Puback, 0, pk.Properties, packets.QosCodes[pk.FixedHeader.Qos])
+		}
+		if s.queueLimited() && pk.FixedHeader.Qos == 2 {
+			added, allowed := s.storeInflight(cl, ack, false)
+			if !allowed {
+				return s.refusePublish(cl, pk, packets.ErrQuotaExceeded)
+			}
+			if added {
+				atomic.AddInt64(&s.Info.Inflight, 1)
+			}
+		}
+	}
+	if pk.FixedHeader.Retain && !s.retainMessage(cl, pk) {
+		// Keep live fan-out when storage is full, including subscribers
+		// using Retain As Published. The previous value remains intact.
+		pk.FixedHeader.Retain = false
 	}
 
 	// If it's inlineClient, it can't handle PUBREC and PUBREL.
@@ -1091,12 +1118,7 @@ func (s *Server) processAdmittedPublish(cl *Client, pk packets.Packet, reject bo
 	}
 
 	cl.State.Inflight.DecreaseReceiveQuota()
-	ack := s.buildAck(pk.PacketID, packets.Puback, 0, pk.Properties, packets.QosCodes[pk.FixedHeader.Qos]) // [MQTT-4.3.2-4]
-	if pk.FixedHeader.Qos == 2 {
-		ack = s.buildAck(pk.PacketID, packets.Pubrec, 0, pk.Properties, packets.CodeSuccess) // [MQTT-3.3.4-1] [MQTT-4.3.3-8]
-	}
-
-	if ok := cl.State.Inflight.Set(ack); ok {
+	if !s.queueLimited() && cl.State.Inflight.Set(ack) {
 		atomic.AddInt64(&s.Info.Inflight, 1)
 		s.hooks.OnQosPublish(cl, ack, ack.Created, 0)
 	}
@@ -1107,11 +1129,13 @@ func (s *Server) processAdmittedPublish(cl *Client, pk packets.Packet, reject bo
 	}
 
 	if pk.FixedHeader.Qos == 1 {
-		if ok := cl.State.Inflight.Delete(ack.PacketID); ok {
+		if !s.queueLimited() && cl.State.Inflight.Delete(ack.PacketID) {
 			atomic.AddInt64(&s.Info.Inflight, -1)
 		}
 		cl.State.Inflight.IncreaseReceiveQuota()
-		s.hooks.OnQosComplete(cl, ack)
+		if !s.queueLimited() {
+			s.hooks.OnQosComplete(cl, ack)
+		}
 	}
 
 	s.publishToSubscribers(pk)
@@ -1122,15 +1146,19 @@ func (s *Server) processAdmittedPublish(cl *Client, pk packets.Packet, reject bo
 
 // retainMessage adds a message to a topic, and if a persistent store is provided,
 // adds the message to the store to be reloaded if necessary.
-func (s *Server) retainMessage(cl *Client, pk packets.Packet) {
+func (s *Server) retainMessage(cl *Client, pk packets.Packet) bool {
 	if s.Options.Capabilities.RetainAvailable == 0 || pk.Ignore {
-		return
+		return true
+	}
+	if s.storage != nil && s.namespace.limits.Storage.RetainedLimited() && !strings.HasPrefix(pk.TopicName, SysPrefix) {
+		return s.storage.StoreRetained(pk)
 	}
 
 	out := pk.Copy(false)
 	r := s.Topics.RetainMessage(out)
 	s.hooks.OnRetainMessage(cl, pk, r)
 	atomic.StoreInt64(&s.Info.Retained, int64(s.Topics.Retained.Len()))
+	return true
 }
 
 // DeliverOptions controls how DeliverLocal fans a packet out to local subscribers.
@@ -1235,7 +1263,9 @@ func (s *Server) publishToClient(cl *Client, sub packets.Subscription, pk packet
 		out.FixedHeader.Qos = s.Options.Capabilities.MaximumQos // [MQTT-3.2.2-9]
 	}
 
-	if cl.Properties.Props.TopicAliasMaximum > 0 {
+	// A durable delivery must retain its full topic across reconnects.
+	// A quota refusal must not install an alias the subscriber never saw.
+	if cl.Properties.Props.TopicAliasMaximum > 0 && !(s.queueLimited() && out.FixedHeader.Qos > 0) {
 		var aliasExists bool
 		out.Properties.TopicAlias, aliasExists = cl.State.TopicAliases.Outbound.Set(pk.TopicName)
 		if out.Properties.TopicAlias > 0 {
@@ -1277,22 +1307,26 @@ func (s *Server) publishToClient(cl *Client, sub packets.Subscription, pk packet
 		// A message waits to be sent if the client's send quota is exhausted, if older
 		// messages are already waiting (so it isn't sent out of order), or if the client
 		// is offline. It stays inflight either way, so it is never lost [MQTT-4.3.2-3].
-		if offline || !cl.State.Inflight.hasSendQuota() || cl.State.Inflight.PendingLen() > 0 {
-			if ok := cl.State.Inflight.SetPending(out); ok {
-				atomic.AddInt64(&s.Info.Inflight, 1)
-				s.hooks.OnQosPublish(cl, out, out.Created, 0)
-			}
-
+		pending := offline || !cl.State.Inflight.hasSendQuota() || cl.State.Inflight.PendingLen() > 0
+		added, allowed := s.storeInflight(cl, out, pending)
+		if !allowed {
+			atomic.AddInt64(&s.Info.InflightDropped, 1)
+			atomic.AddInt64(&s.Info.InflightQuotaDropped, 1)
+			cl.ops.hooks.OnPublishDropped(cl, pk)
+			return out, packets.ErrQuotaExceeded
+		}
+		if added {
+			atomic.AddInt64(&s.Info.Inflight, 1)
+			s.hooks.OnQosPublish(cl, out, out.Created, 0)
+		}
+		if pending {
 			if offline {
 				return out, packets.CodeDisconnect
 			}
 			s.sendPending(cl)
 			return out, nil
 		}
-
-		if ok := cl.State.Inflight.Set(out); ok { // [MQTT-4.3.2-3] [MQTT-4.3.3-3]
-			atomic.AddInt64(&s.Info.Inflight, 1)
-			s.hooks.OnQosPublish(cl, out, out.Created, 0)
+		if added {
 			cl.State.Inflight.DecreaseSendQuota()
 		}
 	}
@@ -1422,7 +1456,9 @@ func (s *Server) processPubrec(cl *Client, pk packets.Packet) error {
 
 	ack := s.buildAck(pk.PacketID, packets.Pubrel, 1, pk.Properties, packets.CodeSuccess) // [MQTT-4.3.3-4] ![MQTT-4.3.3-6]
 	cl.State.Inflight.DecreaseReceiveQuota()                                              // -1 RECV QUOTA
-	cl.State.Inflight.Set(ack)                                                            // [MQTT-4.3.3-5]
+	if _, ok := s.storeInflight(cl, ack, false); !ok {
+		return packets.ErrQuotaExceeded
+	}
 	return cl.WritePacket(ack)
 }
 
@@ -1441,7 +1477,9 @@ func (s *Server) processPubrel(cl *Client, pk packets.Packet) error {
 	}
 
 	ack := s.buildAck(pk.PacketID, packets.Pubcomp, 0, pk.Properties, packets.CodeSuccess) // [MQTT-4.3.3-11]
-	cl.State.Inflight.Set(ack)
+	if !s.queueLimited() {
+		cl.State.Inflight.Set(ack)
+	}
 
 	err := cl.WritePacket(ack)
 	if err != nil {
@@ -1800,8 +1838,8 @@ func (s *Server) sendLWT(cl *Client) {
 		return
 	}
 
-	if pk.FixedHeader.Retain {
-		s.retainMessage(cl, pk)
+	if pk.FixedHeader.Retain && !s.retainMessage(cl, pk) {
+		pk.FixedHeader.Retain = false
 	}
 
 	s.publishToSubscribers(pk)                      // [MQTT-3.1.2-8]
@@ -1996,6 +2034,11 @@ func (s *Server) RestoreSession(c storage.Client, subs []storage.Subscription, i
 	now := time.Now().Unix()
 	for _, v := range inflight {
 		pk := v.ToPacket()
+		if s.queueLimited() && pk.Properties.MessageExpiryInterval > 0 {
+			// The storage representation omits the publisher version.
+			// Message Expiry Interval identifies a v5 message for the sweeper.
+			pk.ProtocolVersion = 5
+		}
 
 		// Stored messages keep the time they were created but not their expiry, so it's
 		// worked out again as it was when they were published, and expired messages are
@@ -2070,7 +2113,18 @@ func (cl *Client) SessionMessages() (subs []storage.Subscription, inflight []sto
 	return cl.sessionMessages(cl.State.Subscriptions.GetAll())
 }
 
-func (cl *Client) sessionMessages(filters map[string]packets.Subscription) (subs []storage.Subscription, inflight []storage.Message) {
+// InflightMessage encodes a proposed insertion exactly as SessionMessages
+// would after inserting it, without exposing it to session replay yet.
+func (cl *Client) InflightMessage(pk packets.Packet) storage.Message {
+	return messageToStore(cl.ID, pk)
+}
+
+// SessionSubscriptions snapshots subscriptions without walking the delivery queue.
+func (cl *Client) SessionSubscriptions() []storage.Subscription {
+	return cl.storedSubscriptions(cl.State.Subscriptions.GetAll())
+}
+
+func (cl *Client) storedSubscriptions(filters map[string]packets.Subscription) (subs []storage.Subscription) {
 	id := cl.ID
 	for _, sub := range filters {
 		subs = append(subs, storage.Subscription{
@@ -2084,8 +2138,13 @@ func (cl *Client) sessionMessages(filters map[string]packets.Subscription) (subs
 		})
 	}
 
+	return subs
+}
+
+func (cl *Client) sessionMessages(filters map[string]packets.Subscription) (subs []storage.Subscription, inflight []storage.Message) {
+	subs = cl.storedSubscriptions(filters)
 	for _, pk := range cl.State.Inflight.GetAll(false) {
-		inflight = append(inflight, messageToStore(id, pk))
+		inflight = append(inflight, cl.InflightMessage(pk))
 	}
 
 	return subs, inflight
@@ -2228,6 +2287,10 @@ func (s *Server) clearExpiredRetainedMessages(now int64) {
 			now-pk.Created > s.Options.Capabilities.MaximumMessageExpiryInterval
 
 		if expired || enforced {
+			if s.storage != nil && s.namespace.limits.Storage.RetainedLimited() && !strings.HasPrefix(filter, SysPrefix) {
+				s.storage.ExpireRetained(filter, now)
+				continue
+			}
 			s.Topics.Retained.Delete(filter)
 			s.hooks.OnRetainedExpired(filter)
 		}
@@ -2249,7 +2312,6 @@ func (s *Server) clearExpiredInflights(now int64) {
 func (s *Server) sendDelayedLWT(dt int64) {
 	for id, pk := range s.loop.willDelayed.GetAll() {
 		if dt > pk.Expiry {
-			s.publishToSubscribers(pk) // [MQTT-3.1.2-8]
 			cl, ok := s.Clients.Get(id)
 			if !ok {
 				// The session has already ended, but the will is still sent, so it is
@@ -2257,9 +2319,10 @@ func (s *Server) sendDelayedLWT(dt int64) {
 				// subscribers on other nodes). They are given a stand-in for the client.
 				cl = s.NewClient(nil, LocalListener, id, false)
 			}
-			if pk.FixedHeader.Retain {
-				s.retainMessage(cl, pk)
+			if pk.FixedHeader.Retain && !s.retainMessage(cl, pk) {
+				pk.FixedHeader.Retain = false
 			}
+			s.publishToSubscribers(pk)  // [MQTT-3.1.2-8]
 			cl.Properties.Will = Will{} // [MQTT-3.1.2-10]
 			s.loop.willDelayed.Delete(id)
 			s.hooks.OnWillSent(cl, pk)

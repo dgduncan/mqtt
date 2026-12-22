@@ -1,0 +1,181 @@
+// SPDX-License-Identifier: MIT
+// Copy alongside local_storage_bench_test.go on the working tree.
+package cluster
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"runtime"
+	"slices"
+	"strconv"
+	"sync"
+	"testing"
+	"time"
+
+	mqtt "github.com/dgduncan/mqtt/v3"
+	"github.com/dgduncan/mqtt/v3/hooks/tenant"
+	"github.com/go-redis/redis/v8"
+	"github.com/rs/xid"
+	"github.com/stretchr/testify/require"
+)
+
+// A full offline queue stays present in both halves of each comparison.
+func TestLocalStorageNeighbors(t *testing.T) {
+	addr := os.Getenv("MQTT_TEST_TENANT_VALKEY_ADDR")
+	if addr == "" || os.Getenv("ARM") != "on" {
+		t.Skip("requires isolated Valkey and ARM=on")
+	}
+	round, err := strconv.Atoi(os.Getenv("ROUND"))
+	require.NoError(t, err)
+	ctx := context.Background()
+	db := redis.NewClient(&redis.Options{Addr: addr})
+	t.Cleanup(func() { _ = db.Close() })
+	store, err := NewStateStore(db, "neighbors-"+xid.New().String())
+	require.NoError(t, err)
+	nodes := sharedGroupWithStore(t, mqtt.NamespaceLimits{}, store)
+	ledger := guardLedger(t)
+	live := localScenario{live: true, retain: true, qos: 1, paced: true, size: 512}
+	full := localScenario{offline: true, qos: 1, paced: true, fill: true, size: 65536}
+	var scopes []mqtt.NamespaceScope
+	var regular, pressure []*tenant.Hook
+	const healthy = 9
+	for i := range healthy + 1 {
+		s := mqtt.NamespaceScope{ID: fmt.Sprintf("bench-%02d", i), Generation: 1}
+		scopes = append(scopes, s)
+		if i < healthy {
+			regular = append(regular, live.register(t, nodes, s, ledger, true)...)
+		} else {
+			pressure = full.register(t, nodes, s, ledger, true)
+		}
+	}
+	require.Eventually(t, func() bool {
+		for _, s := range scopes {
+			for _, n := range nodes {
+				if !n.cluster.NamespaceReady(s) {
+					return false
+				}
+			}
+		}
+		return true
+	}, waitFor, tick)
+	var neighbors, senders []*localPair
+	for i, s := range scopes[:healthy] {
+		neighbors = append(neighbors, live.pair(t, nodes, s, i))
+	}
+	noisy := scopes[healthy]
+	for i := range 3 {
+		senders = append(senders, full.pair(t, nodes, noisy, i))
+	}
+	// 42 identical charges per owner leave less than one message free.
+	start := time.Now()
+	for j := range 42 {
+		for i, p := range senders {
+			time.Sleep(time.Until(start.Add(time.Duration(3*j+i) * time.Second / 75)))
+			_, err := full.send(p, j)
+			require.NoError(t, err)
+		}
+	}
+	initial, err := store.StorageUsage(ctx, noisy)
+	require.NoError(t, err)
+	require.EqualValues(t, 16687188, initial.QueuedBytes)
+	const samples = 240
+	const burst = 150
+	const warm = 16
+	offset := 0
+	for phase := -1; phase < 2; phase++ {
+		busy := phase >= 0 && (phase+round)%2 == 0
+		count := samples
+		if phase < 0 {
+			count = warm
+		}
+		times := make([]time.Duration, healthy*count)
+		scheduled := make([]time.Duration, len(times))
+		var wg sync.WaitGroup
+		_, r0, d0 := localCounts(pressure)
+		before := localInfo(t, db)
+		var m0, m1 runtime.MemStats
+		runtime.ReadMemStats(&m0)
+		start := time.Now()
+		for i, p := range neighbors {
+			wg.Go(func() {
+				for j := range count {
+					target := start.Add(time.Duration(j*healthy+i) * time.Second / (40 * healthy))
+					time.Sleep(time.Until(target))
+					sent := time.Now()
+					elapsed, err := live.send(p, offset+j)
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					times[i*count+j] = elapsed
+					scheduled[i*count+j] = sent.Sub(target) + elapsed
+				}
+			})
+		}
+		if busy {
+			for i, p := range senders {
+				wg.Go(func() {
+					for j := range burst {
+						time.Sleep(time.Until(start.Add(time.Duration(3*j+i) * time.Second / 75)))
+						if _, err := full.send(p, 42+j); err != nil {
+							t.Error(err)
+							return
+						}
+					}
+				})
+			}
+		}
+		wg.Wait()
+		duration := time.Since(start)
+		runtime.ReadMemStats(&m1)
+		after := localInfo(t, db)
+		if t.Failed() {
+			return
+		}
+		offset += count
+		in, r, d := localCounts(regular)
+		require.EqualValues(t, offset*healthy, in)
+		require.Zero(t, r)
+		require.Zero(t, d)
+		_, r, d = localCounts(pressure)
+		want := 0
+		if busy {
+			want = 3 * burst
+		}
+		require.EqualValues(t, want, r-r0)
+		require.EqualValues(t, want, d-d0)
+		usage, err := store.StorageUsage(ctx, noisy)
+		require.NoError(t, err)
+		require.Equal(t, initial, usage)
+		for _, s := range scopes {
+			for _, n := range nodes {
+				require.True(t, n.cluster.NamespaceReady(s))
+			}
+		}
+		if phase < 0 {
+			continue
+		}
+		var tenants []float64
+		for i := range healthy {
+			part := times[i*count : (i+1)*count]
+			slices.Sort(part)
+			tenants = append(tenants, localPercentile(part, 99))
+		}
+		slices.Sort(times)
+		slices.Sort(scheduled)
+		record := map[string]any{
+			"round": round, "phase": phase, "busy": busy, "samples": len(times), "seconds": duration.Seconds(),
+			"queue_refusals": want, "p50_us": localPercentile(times, 50), "p95_us": localPercentile(times, 95), "p99_us": localPercentile(times, 99),
+			"worst_us": float64(times[len(times)-1]) / 1e3, "tenant_p99_us": tenants, "scheduled_p99_us": localPercentile(scheduled, 99),
+			"above_25ms": len(times) - sortUnder(times, 25*time.Millisecond), "scheduled_above_25ms": len(times) - sortUnder(scheduled, 25*time.Millisecond),
+			"valkey_input": after["total_net_input_bytes"] - before["total_net_input_bytes"],
+			"valkey_cpu_s": after["used_cpu_sys"] + after["used_cpu_user"] - before["used_cpu_sys"] - before["used_cpu_user"],
+			"alloc":        m1.TotalAlloc - m0.TotalAlloc, "gc": m1.NumGC - m0.NumGC,
+		}
+		raw, err := json.Marshal(record)
+		require.NoError(t, err)
+		fmt.Println("NEIGHBORS", string(raw))
+	}
+}

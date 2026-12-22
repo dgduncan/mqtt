@@ -66,6 +66,10 @@ manager. Both example users may read and write the same public topics.
 - `max_clients` counts online IDs. `max_sessions` includes offline sessions.
   Zero disables that limit. Raft evaluates these limits across the entire
   group. The process-wide connection ceiling still applies on each pod.
+- The optional `storage` object sets shared storage quotas. Install a
+  compatible binary on every voter and configure the same persistent
+  Valkey state store before registering a capped generation. Existing
+  registrations without storage quotas keep their original encoding.
 - Load identical files on all members. The CLI reads the file at startup.
   Roll the members to pick up changes. The group replicates lifecycle and
   limits. Operators distribute authentication and ACL policy separately.
@@ -175,7 +179,7 @@ sessions. A client can also trigger takeover by reconnecting. Disconnects
 and releases from earlier epochs cannot release a newer claim.
 
 Valkey stores snapshots of persistent sessions and versioned retained
-values, including deletions. A failed checkpoint blocks that scope and
+values. A failed checkpoint blocks that scope and
 affects node readiness while the broker retries. Plan for Valkey
 availability, backup, retention and write volume. A pending will already
 captured at disconnect can survive migration or restart. A process crash
@@ -184,7 +188,53 @@ Embedded applications can install the [tenant hook](../hooks/tenant/README.md)
 for per-client and group publish limits, per-session subscription limits,
 usage reporting and a shared monthly egress hold. The host owns billing,
 allocation across customer accounts and policy distribution. The example
-CLI credential file only configures session and connection quotas.
+CLI credential file supports session, connection and storage quotas.
+
+### Storage configuration
+
+For example, add this property to a tenant in `MQTT_NAMESPACE_FILE`.
+
+```json
+"storage": {
+  "max_retained_messages": 1000,
+  "max_retained_bytes": 10485760,
+  "max_queued_bytes": 16777216
+}
+```
+
+These are hard logical ceilings for the whole namespace. A capped session
+updates its charge in the same operation as its checkpoint. Even a clean
+session accounts for outstanding QoS work while connected, without saving
+a replayable session. Capped retained writes commit on the originating
+member. Peers check the stored version before installing a replica.
+Deletion removes the record and version so churning topics cannot create
+an unbounded list of deletion markers. Snapshots reconcile missed deletes.
+Unretained QoS 0 traffic requires no storage calls unless it generates
+other state changes. Budget for Valkey latency on storage mutations.
+
+### Incremental offline queues
+
+With `max_queued_bytes` enabled, the session checkpoint holds connection
+metadata, subscriptions and the delayed will. Inflight records live in
+separate fields of the same generation hash. Each insert, QoS transition,
+acknowledgement or expiry updates one packet, its replay links and both
+byte totals under the owning epoch in a single Valkey script. Replacing a
+packet keeps its position. The list also preserves order across packet ID
+wraparound. Retiring the generation removes all fields together.
+
+After a quota refusal the owner checks the proposed charge before encoding
+the next packet. This check reserves nothing. If space is available, the
+write checks the limit again atomically. A smaller packet can fit immediately.
+The broker still rebuilds the full list on an ownership change or after a
+store outage. Size recovery timeouts for the largest permitted session.
+
+On a coordinated upgrade, a capped session with the earlier embedded queue
+is converted when its owner first checkpoints it. Older binaries cannot
+replay the separate fields. Stop older writers before opening a capped
+generation with this version and take a backup before upgrading. Uncapped
+sessions keep the original checkpoint format.
+
+See [the embedded example and refusal semantics](../hooks/tenant/README.md#distributed-storage-limits).
 
 ## Verification
 
