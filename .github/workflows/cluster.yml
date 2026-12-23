@@ -29,6 +29,7 @@ jobs:
           chart=deploy/helm/mochi-cluster
           values=$chart/ci/kind-values.yaml
           helm template t $chart -f $values | kubeconform -strict -summary
+          helm template t $chart -f $chart/examples/free-tier.yaml | kubeconform -strict -summary
           helm template t $chart -f $values --set tls.enabled=true --set tls.secretName=tls \
             --set websocket.enabled=true --set plainMQTT.enabled=false | kubeconform -strict -summary
           # a chart without auth configured must refuse to render

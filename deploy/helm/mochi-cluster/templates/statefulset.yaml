@@ -1,4 +1,6 @@
 {{- $listeners := include "mochi.listeners" . | fromJson -}}
+{{- $policy := .Values.tenantPolicy -}}
+{{- $ledger := and $policy.enabled $policy.ledgerSecret -}}
 {{- if not (kindIs "bool" .Values.metrics.dedicatedListener) -}}
   {{- fail "metrics.dedicatedListener must be true or false" -}}
 {{- end -}}
@@ -38,6 +40,9 @@ spec:
         {{- end }}
       annotations:
         checksum/auth: {{ toYaml .Values.auth | sha256sum }}
+        {{- if $policy.enabled }}
+        checksum/tenant-policy: {{ include "mochi.tenantPolicy" . | sha256sum }}
+        {{- end }}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -70,9 +75,17 @@ spec:
         - name: mochi
           image: {{ include "mochi.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          {{- if not $listeners.plainMQTT }}
-          # An empty MQTT_LISTEN falls back to :1883. The flag disables the listener.
-          args: ["-mqtt="]
+          {{- if or (not $listeners.plainMQTT) $policy.enabled }}
+          args:
+            {{- if not $listeners.plainMQTT }}
+            # An empty MQTT_LISTEN falls back to :1883. The flag disables the listener.
+            - -mqtt=
+            {{- end }}
+            {{- if $policy.enabled }}
+            # Older binaries must fail on unknown flags instead of ignoring the policy.
+            - -tenant-policy-file=/etc/mochi/policy/policy.json
+            - -tenant-members={{ .Values.replicaCount }}
+            {{- end }}
           {{- end }}
           securityContext:
             allowPrivilegeEscalation: false
@@ -114,6 +127,15 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.namespaces.valkeySecret | quote }}
                   key: url
+            {{- end }}
+            {{- if $ledger }}
+            - name: MQTT_TENANT_LEDGER_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $ledger | quote }}
+                  key: url
+            {{- end }}
+            {{- if or .Values.namespaces.valkeySecret $ledger }}
             - { name: MQTT_STATE_PREFIX, value: {{ .Values.namespaces.statePrefix | quote }} }
             {{- end }}
             {{- else if include "mochi.useAuthFile" . }}
@@ -187,6 +209,9 @@ spec:
             - { name: tenants, mountPath: /etc/mochi/tenants, readOnly: true }
             - { name: peers, mountPath: /etc/mochi/peers, readOnly: true }
             {{- end }}
+            {{- if $policy.enabled }}
+            - { name: tenant-policy, mountPath: /etc/mochi/policy, readOnly: true }
+            {{- end }}
             {{- if include "mochi.useAuthFile" . }}
             - { name: auth, mountPath: /etc/mochi/auth, readOnly: true }
             {{- end }}
@@ -199,6 +224,10 @@ spec:
           secret: { secretName: {{ .Values.namespaces.existingSecret | quote }} }
         - name: peers
           secret: { secretName: {{ .Values.namespaces.peerTLSSecret | quote }} }
+        {{- end }}
+        {{- if $policy.enabled }}
+        - name: tenant-policy
+          configMap: { name: {{ include "mochi.fullname" . }}-tenant-policy }
         {{- end }}
         {{- if include "mochi.useAuthFile" . }}
         - name: auth

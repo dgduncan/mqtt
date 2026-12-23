@@ -39,7 +39,7 @@ func TestTenantCredentials(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "tenants.json")
 	load := func(doc string) (*mqtt.Server, error) {
 		require.NoError(t, os.WriteFile(file, []byte(doc), 0600))
-		return configuredServer(&config{NamespaceFile: file}, slog.Default())
+		return configuredServer(&config{NamespaceFile: file}, slog.Default(), nil)
 	}
 	for _, doc := range []string{
 		`{}`, `{"tenants":[]}`, `{"tenants":[{"id":"a","users":[{"username":"u","password":"p"}]}]}`,

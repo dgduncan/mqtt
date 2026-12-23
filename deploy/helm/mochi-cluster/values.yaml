@@ -3,7 +3,7 @@
 replicaCount: 3
 
 image:
-  repository: ghcr.io/dgduncan/mochi-cluster
+  repository: ghcr.io/upperz-llc/mochi-cluster
   tag: ""          # defaults to the chart's appVersion
   digest: ""       # sha256:..., used instead of the tag when set (CI deploys by digest)
   pullPolicy: IfNotPresent
@@ -32,7 +32,71 @@ namespaces:
   existingSecret: ""
   peerTLSSecret: ""
   valkeySecret: ""  # key "url" in this Secret holds a redis:// or rediss:// URL
-  statePrefix: ""   # unique per independent Raft group
+  statePrefix: ""   # unique per Raft group, shared by the state store and tenant ledger
+
+# Install one tenant hook per namespace using this common policy. Requires
+# namespaces.existingSecret and peer TLS. See examples/free-tier.yaml.
+# All policy values below are public. Supply credentials only via Secrets.
+# Changing the policy rolls the pods. Coordinate replica count changes because
+# tenant-wide rates are divided among the fixed StatefulSet ordinals.
+tenantPolicy:
+  enabled: false
+  # Optional separate Valkey Secret (key "url") for usage and cooldowns.
+  # Defaults to namespaces.valkeySecret. Either store needs namespaces.statePrefix.
+  ledgerSecret: ""
+  # Zero or omitted limits keep broker defaults. Set topicAliasMaximum to
+  # zero explicitly to disable aliases. Session expiry is in seconds.
+  # Remove {} to use the example keys below. The namespace Secret may
+  # further reduce client, session and storage limits.
+  limits: {}
+  #  maxClients: 100             # online clients per namespace
+  #  maxSessions: 200            # includes offline sessions
+  #  maxRetainedMessages: 1000   # all three storage limits require
+  #  maxRetainedBytes: 10485760  # namespaces.valkeySecret and persistent Raft
+  #  maxQueuedBytes: 16777216
+  #  maxPacketBytes: 262144
+  #  receiveMaximum: 20
+  #  maxInflight: 100
+  #  maxSessionExpiry: 3600
+  #  topicAliasMaximum: 0
+  #  noInheritedPropertiesOnAck: true
+  #  maxSubscriptions: 100        # per session
+  #  publishRatePerSecond: 50     # per client on this member
+  #  tenantPublishRatePerSecond: 500
+  usage:
+    # Optional soft egress limit per namespace generation per UTC month.
+    # Omit for no cap. Zero blocks new publishes. Requires a ledger.
+    # monthlyBytesOut: 1000000000
+    syncInterval: 5s
+    syncTimeout: 2s
+    maxSyncAge: 30s
+  guardrails:
+    # Choose "observe" to report proposed actions or "enforce" to apply
+    # them before adding any guardrail settings below.
+    # The limits and usage sections remain active in all three modes.
+    mode: "off"
+    # maxDevices: 1024           # tracked devices per member and shared strike table
+    # eventBuffer: 64            # zero disables per-device events
+    # reportPerSecond: 100       # attempted publishes per device
+    # immediatePerSecond: 1000
+    # sustainedPerSecond: 200    # set together with consecutiveSeconds
+    # consecutiveSeconds: 3
+    # Token buckets need both a rate and a burst. Tenant bursts must cover
+    # all replicas. Use a values file for fractional rates.
+    # clientBytes: {perSecond: 2097152, burst: 8388608}
+    # tenantBytes: {perSecond: 10485760, burst: 33554432}
+    # clientConnects: {perSecond: 0.5, burst: 5}
+    # tenantConnects: {perSecond: 20, burst: 100}
+    # subscriptionChanges: {perSecond: 10, burst: 20}  # per device
+    # tenantDeliveryBytes: {perSecond: 10485760, burst: 33554432}
+    # maxDeliveryWait: 500ms
+    # idleTimeout: 10m
+    # writeTimeout: 10s
+    # Cooldowns require a ledger and a resetAfter at least as long as
+    # the final cooldown. Use increasing whole-millisecond durations.
+    # cooldowns: [5s, 30s, 2m, 10m, 30m]
+    # resetAfter: 30m
+    # storeTimeout: 500ms
 
 persistence:
   enabled: false

@@ -17,6 +17,7 @@ import (
 
 	mqtt "github.com/dgduncan/mqtt/v3"
 	"github.com/dgduncan/mqtt/v3/cluster"
+	"github.com/dgduncan/mqtt/v3/hooks/tenant"
 	"github.com/dgduncan/mqtt/v3/packets"
 	"github.com/go-redis/redis/v8"
 )
@@ -87,27 +88,40 @@ func (users tenantCredentials) authorize(id mqtt.NamespaceIdentity, clientID, to
 	return false
 }
 
-func configuredServer(cfg *config, logger *slog.Logger) (*mqtt.Server, error) {
+func readConfigFile(path string, dst any) error {
+	file, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	decoder := json.NewDecoder(file)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(dst); err != nil {
+		return err
+	}
+	if decoder.Decode(new(any)) != io.EOF {
+		return errors.New("expected a single JSON configuration")
+	}
+	return nil
+}
+
+func configuredServer(cfg *config, logger *slog.Logger, policy *tenantPolicy) (*mqtt.Server, error) {
 	options := &mqtt.Options{InlineClient: true, Logger: logger}
 	if cfg.NamespaceFile == "" {
 		s := mqtt.New(options)
 		return s, addAuth(s, cfg)
 	}
-	file, err := os.Open(cfg.NamespaceFile)
-	if err != nil {
-		return nil, err
-	}
-	defer file.Close()
 	var doc struct {
 		Tenants []tenantConfig `json:"tenants"`
 	}
-	decoder := json.NewDecoder(file)
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&doc); err != nil {
+	if err := readConfigFile(cfg.NamespaceFile, &doc); err != nil {
 		return nil, err
 	}
-	if decoder.Decode(new(any)) != io.EOF || len(doc.Tenants) == 0 {
+	if len(doc.Tenants) == 0 {
 		return nil, errors.New("expected one nonempty tenant configuration")
+	}
+	if policy != nil {
+		options.Capabilities = policy.Limits.capabilities()
 	}
 	users := make(tenantCredentials)
 	options.AuthenticateNamespace = users.authenticate
@@ -116,7 +130,7 @@ func configuredServer(cfg *config, logger *slog.Logger) (*mqtt.Server, error) {
 		if len(t.Users) == 0 {
 			return nil, errors.New("tenant needs at least one user")
 		}
-		ns, err := s.RegisterNamespaceScope(t.NamespaceScope, users.authorize, t.NamespaceLimits)
+		ns, err := policy.register(s, t, users.authorize)
 		if err != nil {
 			return nil, err
 		}
@@ -155,10 +169,26 @@ func peerTLS(dir string) (*tls.Config, error) {
 	return &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}, RootCAs: pool, ClientCAs: pool, ClientAuth: tls.RequireAndVerifyClientCert, ServerName: "mqtt-peer"}, nil
 }
 
-func configureStorage(ctx context.Context, cfg *config, opts *cluster.Options) (func(), error) {
+func openValkey(ctx context.Context, url string) (*redis.Client, error) {
+	o, err := redis.ParseURL(url)
+	if err != nil {
+		return nil, errors.New("invalid Valkey URL")
+	}
+	db := redis.NewClient(o)
+	if err := db.Ping(ctx).Err(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return db, nil
+}
+
+func configureStorage(ctx context.Context, cfg *config, opts *cluster.Options, policy *tenantPolicy) (func(), error) {
 	var raftDB io.Closer
-	var db *redis.Client
+	var db, ledgerDB *redis.Client
 	closeAll := func() {
+		if ledgerDB != nil && ledgerDB != db {
+			_ = ledgerDB.Close()
+		}
 		if db != nil {
 			_ = db.Close()
 		}
@@ -166,25 +196,35 @@ func configureStorage(ctx context.Context, cfg *config, opts *cluster.Options) (
 			_ = raftDB.Close()
 		}
 	}
+	var err error
 	if cfg.DataDir != "" {
-		var err error
 		raftDB, err = cluster.OpenRaftStore(cfg.DataDir, opts, cfg.NamespaceFile != "")
 		if err != nil {
 			return nil, err
 		}
 	}
 	if cfg.ValkeyURL != "" {
-		o, err := redis.ParseURL(cfg.ValkeyURL)
+		db, err = openValkey(ctx, cfg.ValkeyURL)
 		if err != nil {
-			closeAll()
-			return nil, errors.New("invalid MQTT_VALKEY_URL")
-		}
-		db = redis.NewClient(o)
-		if err = db.Ping(ctx).Err(); err != nil {
 			closeAll()
 			return nil, err
 		}
 		opts.StateStore, err = cluster.NewStateStore(db, cfg.StatePrefix)
+		if err != nil {
+			closeAll()
+			return nil, err
+		}
+	}
+	if policy != nil && (db != nil || cfg.TenantLedgerURL != "") {
+		ledgerDB = db
+		if cfg.TenantLedgerURL != "" {
+			ledgerDB, err = openValkey(ctx, cfg.TenantLedgerURL)
+			if err != nil {
+				closeAll()
+				return nil, err
+			}
+		}
+		policy.opts.Ledger, err = tenant.NewLedger(ledgerDB, cfg.StatePrefix)
 		if err != nil {
 			closeAll()
 			return nil, err

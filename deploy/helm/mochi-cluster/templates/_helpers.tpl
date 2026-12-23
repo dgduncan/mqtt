@@ -51,6 +51,11 @@ app.kubernetes.io/instance: {{ .Release.Name | quote }}
 {{- if or .Values.auth.existingSecret .Values.auth.ledger }}true{{ end }}
 {{- end }}
 
+{{/* Hash and mount exactly the same non-secret JSON. */}}
+{{- define "mochi.tenantPolicy" -}}
+{{- omit .Values.tenantPolicy "enabled" "ledgerSecret" | mustToJson -}}
+{{- end }}
+
 {{/* Helm --set passes yes/no as strings. A raw "no" is truthy in a template. */}}
 {{- define "mochi.listeners" -}}
 {{- $enabled := dict -}}

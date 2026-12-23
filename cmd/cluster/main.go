@@ -72,13 +72,10 @@ func run(ctx context.Context, cfg *config) error {
 	logger := newLogger(cfg)
 	slog.SetDefault(logger)
 	logger.Info("starting mochi cluster node", "version", version, "node", cfg.NodeName)
+	defer logger.Info("stopped")
 
-	server, err := configuredServer(cfg, logger)
+	policy, err := loadTenantPolicy(cfg, logger)
 	if err != nil {
-		return err
-	}
-
-	if err := addListeners(server, cfg); err != nil {
 		return err
 	}
 
@@ -87,11 +84,31 @@ func run(ctx context.Context, cfg *config) error {
 		return err
 	}
 
-	closeStorage, err := configureStorage(ctx, cfg, &opts)
+	closeStorage, err := configureStorage(ctx, cfg, &opts, policy)
 	if err != nil {
 		return err
 	}
 	defer closeStorage()
+	server, err := configuredServer(cfg, logger, policy)
+	if err != nil {
+		return err
+	}
+	if policy != nil {
+		if err := policy.workers.start(ctx, policy.opts.Ledger != nil); err != nil {
+			_ = server.Close()
+			return err
+		}
+		defer policy.workers.stop() // after the broker disconnects clients, before closing Valkey
+		logger.Info("tenant policy loaded", "namespaces", len(policy.workers.hooks),
+			"member", policy.opts.MemberIndex, "members", policy.opts.Members,
+			"guardrails", policy.Guardrails.Mode, "ledger", policy.opts.Ledger != nil,
+			"monthlyCap", policy.Usage.MonthlyBytesOut != nil)
+	}
+	defer server.Close() // also leaves the cluster
+
+	if err := addListeners(server, cfg); err != nil {
+		return err
+	}
 	node, err := cluster.New(server, opts)
 	if err != nil {
 		return err
@@ -106,7 +123,6 @@ func run(ctx context.Context, cfg *config) error {
 	}
 
 	if err := server.Serve(); err != nil { // starts the listeners, and returns
-		_ = server.Close()
 		return err
 	}
 
@@ -122,8 +138,6 @@ func run(ctx context.Context, cfg *config) error {
 		}
 		// A second bind can fail before the first Serve registers its listener.
 		serving.Wait()
-		_ = server.Close() // also leaves the cluster
-		logger.Info("stopped")
 	}()
 
 	metrics := http.NewServeMux()

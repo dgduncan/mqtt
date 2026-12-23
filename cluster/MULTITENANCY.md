@@ -82,6 +82,8 @@ manager. Both example users may read and write the same public topics.
 | `MQTT_PEER_TLS_DIR` | Dedicated group CA in `ca.crt`, certificate in `tls.crt` and key in `tls.key`. Certificates need DNS SAN `mqtt-peer` and client and server usage |
 | `MQTT_DATA_DIR` | Private writable directory per voter for Bolt logs, stable state and snapshots |
 | `MQTT_VALKEY_URL`, `MQTT_STATE_PREFIX` | Shared Redis-compatible endpoint and unique group prefix. Requires persistent Raft storage |
+| `MQTT_TENANT_POLICY_FILE`, `MQTT_TENANT_MEMBERS` | Optional non-secret JSON policy file and fixed number of member slots. Equivalent to `-tenant-policy-file` and `-tenant-members` |
+| `MQTT_TENANT_LEDGER_URL` | Optional separate Redis-compatible endpoint for usage and cooldowns. Defaults to the state store and uses the same group prefix |
 
 Peer TLS protects RPC, replication and Raft. Use a dedicated trust root for
 each group. Peers trusted by that CA can act on behalf of the group. Protect
@@ -126,6 +128,64 @@ volumes for the voter IDs. The chart starts persistent voters in parallel
 so a cold group can regain quorum. Preserve the PVCs and the matching
 Valkey dataset across restarts. Loss of all voter state requires an
 explicit recovery plan. A Valkey hash alone cannot establish ownership.
+
+## Tenant policy
+
+The [free-tier profile](../deploy/helm/mochi-cluster/examples/free-tier.yaml)
+installs the [tenant hook](../hooks/tenant/README.md) on every namespace.
+Start with a new group and the four Secrets listed in the profile. Choose a
+stable, unique state prefix and a broker image built with the matching chart.
+
+```sh
+chart=deploy/helm/mochi-cluster
+helm template free "$chart" -f "$chart/examples/free-tier.yaml" \
+  --set-string image.repository="$IMAGE" --set-string image.tag="$TAG" \
+  --set-string namespaces.statePrefix="$GROUP"
+```
+
+Set `tenantPolicy.enabled` to enable the hook. With it disabled, the
+broker continues to use just the native namespace limits and ACLs. The
+chart mounts the non-secret policy in a ConfigMap and passes the file
+path and replica count as flags. Older binaries reject the flags.
+For a direct launch, use the JSON representation of `tenantPolicy`
+without `enabled` or `ledgerSecret`. Unknown fields and invalid policies
+stop startup. Use one identical policy for the group.
+
+| Section | Enforcement |
+| --- | --- |
+| `limits.maxClients`, `maxSessions`, `maxRetainedMessages`, `maxRetainedBytes`, `maxQueuedBytes` | Each namespace gets its own group-wide ceilings. The smaller positive value from the policy and the namespace Secret wins. Storage caps require persistent voters and shared Valkey state. |
+| `limits.maxPacketBytes`, `receiveMaximum`, `maxInflight`, `maxSessionExpiry`, `topicAliasMaximum`, `noInheritedPropertiesOnAck` | MQTT capabilities shared by all clients. Session expiry is in seconds. Explicitly set the topic alias maximum to zero to disable aliases. |
+| `limits.maxSubscriptions`, `publishRatePerSecond`, `tenantPublishRatePerSecond` | Caps filters per session and accepted publishes per client and namespace, independently of guardrail mode. |
+| `guardrails` | Set `mode` to `observe` to record proposed actions or `enforce` to apply them. Leave the section at its default to turn off guardrails. The [values reference](../deploy/helm/mochi-cluster/values.yaml) lists attempt, byte, reconnect, subscription churn, delivery, idle, write and cooldown settings. Use duration strings such as `500ms` and `10m`. |
+| `usage` | A shared ledger tracks accepted traffic, delivery and connection time. Omit `monthlyBytesOut` for unlimited egress. An explicit zero holds all new client publishes. |
+
+Each voter uses the final ordinal of its node name, for example slot 2
+for `free-mochi-cluster-2`. Tenant rates and bursts are split across fixed
+slots. Client buckets are local. Keep ordinals unique, keep membership
+fixed during rollouts and avoid autoscaling this profile. Changing the
+policy triggers a rolling restart. Changing credentials in an existing
+Secret requires a separate rollout. During a rollout old and new hook
+settings can coexist. Raft fixes connection, session and storage ceilings
+at registration. Changing those ceilings requires a new generation or a
+new group. A mismatched member cannot serve that namespace.
+
+By default the ledger reuses the Valkey state pool with separate keys.
+For a dedicated ledger set `tenantPolicy.ledgerSecret` to a Secret holding
+`url` and supply `namespaces.statePrefix`. A ledger alone supports usage
+and progressive cooldowns. It provides no durable MQTT session storage.
+Set a positive `guardrails.eventBuffer` to log device decisions at info
+level. Restrict access to those logs because they include client IDs.
+
+The example grants each namespace generation 1,000,000,000 delivered
+bytes each UTC calendar month. The broker reads existing totals before
+serving, syncs every `syncInterval`, handles early flush requests and
+flushes on shutdown. `syncTimeout` bounds each checkpoint. A capped hook
+holds new publishes when totals are stale beyond `maxSyncAge`, at rollover
+until the new month is synced, or when the cap is reached. Pending
+deliveries, retries and concurrent traffic can exceed this soft ceiling.
+Account-wide suspension, carryover of spending across generations and
+durable billing reports remain the application's responsibility.
+See [reporting and allowances](../hooks/tenant/README.md#reporting-and-allowances).
 
 ## Embedding and lifecycle
 

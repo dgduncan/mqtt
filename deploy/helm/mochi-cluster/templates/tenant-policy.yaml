@@ -1,0 +1,49 @@
+{{- $policy := .Values.tenantPolicy -}}
+{{- if $policy.enabled }}
+{{- $ns := .Values.namespaces }}
+{{- $limits := $policy.limits | default dict }}
+{{- $guards := $policy.guardrails | default dict }}
+{{- $capped := hasKey ($policy.usage | default dict) "monthlyBytesOut" }}
+{{- if not $ns.existingSecret }}
+  {{- fail "tenantPolicy.enabled requires namespaces.existingSecret" }}
+{{- end }}
+{{- if not (regexMatch "^[1-9][0-9]*$" (toString .Values.replicaCount)) }}
+  {{- fail "tenantPolicy requires a positive integer replicaCount" }}
+{{- end }}
+{{- if and $policy.ledgerSecret (not $ns.statePrefix) }}
+  {{- fail "tenantPolicy.ledgerSecret requires namespaces.statePrefix" }}
+{{- end }}
+{{- if and (not $ns.valkeySecret) (or (int64 $limits.maxRetainedMessages) (int64 $limits.maxRetainedBytes) (int64 $limits.maxQueuedBytes)) }}
+  {{- fail "tenantPolicy storage limits require namespaces.valkeySecret" }}
+{{- end }}
+{{- if and (or $guards.cooldowns $capped) (not (or $ns.valkeySecret $policy.ledgerSecret)) }}
+  {{- fail "tenantPolicy cooldowns and monthlyBytesOut require namespaces.valkeySecret or tenantPolicy.ledgerSecret" }}
+{{- end }}
+{{- if and (eq ($guards.mode | default "off") "off") (omit $guards "mode") }}
+  {{- fail "set tenantPolicy.guardrails.mode to observe or enforce before supplying guardrail settings" }}
+{{- end }}
+{{- if and $guards.cooldowns (not $guards.resetAfter) }}
+  {{- fail "tenantPolicy.guardrails.cooldowns require resetAfter" }}
+{{- end }}
+{{- if ne (gt (int64 $guards.sustainedPerSecond) 0) (gt (int64 $guards.consecutiveSeconds) 0) }}
+  {{- fail "set tenantPolicy.guardrails.sustainedPerSecond and consecutiveSeconds together" }}
+{{- end }}
+{{- range $name := list "clientBytes" "tenantBytes" "clientConnects" "tenantConnects" "subscriptionChanges" "tenantDeliveryBytes" }}
+  {{- with index $guards $name }}
+    {{- if ne (gt (float64 .perSecond) 0.0) (gt (int64 .burst) 0) }}
+      {{- fail (printf "tenantPolicy.guardrails.%s requires both perSecond and burst to be positive or both zero" $name) }}
+    {{- end }}
+    {{- if and (hasPrefix "tenant" $name) (gt (int64 .burst) 0) (lt (int64 .burst) (int64 $.Values.replicaCount)) }}
+      {{- fail (printf "tenantPolicy.guardrails.%s.burst must cover all replicas" $name) }}
+    {{- end }}
+  {{- end }}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "mochi.fullname" . }}-tenant-policy
+  labels: {{- include "mochi.labels" . | nindent 4 }}
+data:
+  policy.json: |-
+    {{ include "mochi.tenantPolicy" . }}
+{{- end }}

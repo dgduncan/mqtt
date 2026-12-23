@@ -1,0 +1,60 @@
+# Use a broker image built with tenant policy support. Create these Secrets
+# in the release namespace first. Give each broker group a unique statePrefix
+# and keep its Valkey dataset and voter PVCs across restarts.
+replicaCount: 3
+cluster:
+  gossipKey:
+    existingSecret: broker-gossip       # gossip-key
+    create: false
+namespaces:
+  existingSecret: broker-tenants        # tenants.json with IDs, generations, users and ACLs
+  peerTLSSecret: broker-peer-tls        # ca.crt, tls.crt and tls.key for mqtt-peer
+  valkeySecret: broker-valkey           # url of durable Valkey for state, usage and cooldowns
+  statePrefix: free-cell-eu-1
+persistence:
+  enabled: true
+  size: 10Gi
+websocket:
+  enabled: true
+# Terminate TLS for MQTT and WebSocket at the edge. Set networkPolicy.clientFrom
+# to the edge's pod selector before admitting clients.
+service:
+  type: ClusterIP
+
+tenantPolicy:
+  enabled: true
+  limits:
+    maxClients: 100
+    maxSessions: 200
+    maxRetainedMessages: 1000
+    maxRetainedBytes: 10485760          # 10 MiB
+    maxQueuedBytes: 16777216            # 16 MiB
+    maxPacketBytes: 262144              # 256 KiB
+    receiveMaximum: 20
+    maxInflight: 100
+    maxSessionExpiry: 3600
+    topicAliasMaximum: 0
+    noInheritedPropertiesOnAck: true
+    maxSubscriptions: 100
+    publishRatePerSecond: 50
+    tenantPublishRatePerSecond: 500
+  usage:
+    monthlyBytesOut: 1000000000         # 1 GB per namespace generation per UTC month
+    syncInterval: 5s
+    syncTimeout: 2s
+    maxSyncAge: 30s
+  guardrails:
+    mode: enforce
+    maxDevices: 1024
+    eventBuffer: 64
+    reportPerSecond: 100
+    immediatePerSecond: 1000
+    sustainedPerSecond: 200
+    consecutiveSeconds: 3
+    clientBytes: {perSecond: 2097152, burst: 8388608}
+    tenantBytes: {perSecond: 10485760, burst: 33554432}
+    clientConnects: {perSecond: 0.5, burst: 5}
+    tenantConnects: {perSecond: 20, burst: 100}
+    idleTimeout: 10m
+    cooldowns: [5s, 30s, 2m, 10m, 30m]
+    resetAfter: 30m

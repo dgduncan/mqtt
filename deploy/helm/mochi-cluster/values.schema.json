@@ -1,0 +1,96 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "properties": {
+    "namespaces": {
+      "type": "object",
+      "properties": {
+        "existingSecret": {"$ref": "#/definitions/secretName"},
+        "peerTLSSecret": {"$ref": "#/definitions/secretName"},
+        "valkeySecret": {"$ref": "#/definitions/secretName"},
+        "statePrefix": {"type": "string", "pattern": "^$|\\S"}
+      }
+    },
+    "tenantPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled"],
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "ledgerSecret": {"$ref": "#/definitions/secretName"},
+        "limits": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "maxClients": {"$ref": "#/definitions/count"},
+            "maxSessions": {"$ref": "#/definitions/count"},
+            "maxRetainedMessages": {"$ref": "#/definitions/storage"},
+            "maxRetainedBytes": {"$ref": "#/definitions/storage"},
+            "maxQueuedBytes": {"$ref": "#/definitions/storage"},
+            "maxPacketBytes": {"$ref": "#/definitions/uint32"},
+            "receiveMaximum": {"$ref": "#/definitions/uint16"},
+            "maxInflight": {"$ref": "#/definitions/uint16"},
+            "maxSessionExpiry": {"$ref": "#/definitions/uint32"},
+            "topicAliasMaximum": {"$ref": "#/definitions/uint16"},
+            "noInheritedPropertiesOnAck": {"type": "boolean"},
+            "maxSubscriptions": {"$ref": "#/definitions/count"},
+            "publishRatePerSecond": {"$ref": "#/definitions/count"},
+            "tenantPublishRatePerSecond": {"$ref": "#/definitions/count"}
+          }
+        },
+        "usage": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "monthlyBytesOut": {"$ref": "#/definitions/count"},
+            "syncInterval": {"$ref": "#/definitions/duration"},
+            "syncTimeout": {"$ref": "#/definitions/duration"},
+            "maxSyncAge": {"$ref": "#/definitions/duration"}
+          }
+        },
+        "guardrails": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "mode": {"enum": ["off", "observe", "enforce"]},
+            "maxDevices": {"$ref": "#/definitions/count"},
+            "eventBuffer": {"$ref": "#/definitions/count"},
+            "reportPerSecond": {"$ref": "#/definitions/count"},
+            "immediatePerSecond": {"$ref": "#/definitions/count"},
+            "sustainedPerSecond": {"$ref": "#/definitions/count"},
+            "consecutiveSeconds": {"$ref": "#/definitions/count"},
+            "clientBytes": {"$ref": "#/definitions/rate"},
+            "tenantBytes": {"$ref": "#/definitions/rate"},
+            "clientConnects": {"$ref": "#/definitions/rate"},
+            "tenantConnects": {"$ref": "#/definitions/rate"},
+            "subscriptionChanges": {"$ref": "#/definitions/rate"},
+            "tenantDeliveryBytes": {"$ref": "#/definitions/rate"},
+            "maxDeliveryWait": {"$ref": "#/definitions/duration"},
+            "idleTimeout": {"$ref": "#/definitions/duration"},
+            "writeTimeout": {"$ref": "#/definitions/duration"},
+            "cooldowns": {"type": "array", "items": {"$ref": "#/definitions/duration"}},
+            "resetAfter": {"$ref": "#/definitions/duration"},
+            "storeTimeout": {"$ref": "#/definitions/duration"}
+          }
+        }
+      }
+    }
+  },
+  "definitions": {
+    "secretName": {"type": "string", "maxLength": 253, "pattern": "^$|^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$"},
+    "count": {"type": "integer", "minimum": 0, "maximum": 9223372036854775807},
+    "storage": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+    "uint32": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+    "uint16": {"type": "integer", "minimum": 0, "maximum": 65535},
+    "duration": {"type": "string", "pattern": "^(0|(([0-9]+(\\.[0-9]*)?|\\.[0-9]+)(ns|[uµμ]s|ms|s|m|h))+)$"},
+    "rate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["perSecond", "burst"],
+      "properties": {
+        "perSecond": {"type": "number", "minimum": 0},
+        "burst": {"$ref": "#/definitions/count"}
+      }
+    }
+  }
+}
