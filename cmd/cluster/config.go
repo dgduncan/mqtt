@@ -35,6 +35,7 @@ type config struct {
 	TLSKeyFile  string
 	WSAddr      string // websocket listener, empty to disable
 	AdminAddr   string // metrics, health and draining, empty to disable
+	MetricsAddr string // optional metrics-only listener
 
 	BindAddr    string
 	Advertise   string
@@ -85,6 +86,7 @@ func parseConfig(args []string, getenv func(string) string) (*config, error) {
 	fs.StringVar(&c.TLSKeyFile, "tls-key", env.str("MQTT_TLS_KEY_FILE", ""), "tls key file [MQTT_TLS_KEY_FILE]")
 	fs.StringVar(&c.WSAddr, "ws", env.str("MQTT_WS_LISTEN", ""), "mqtt websocket listener address, empty to disable [MQTT_WS_LISTEN]")
 	fs.StringVar(&c.AdminAddr, "admin", env.str("MQTT_ADMIN_LISTEN", ":8080"), "admin http address for /metrics, /stats, /healthz, /livez and /drain [MQTT_ADMIN_LISTEN]")
+	fs.StringVar(&c.MetricsAddr, "metrics", env.str("MQTT_METRICS_LISTEN", ""), "separate http address for GET /metrics only, empty to disable [MQTT_METRICS_LISTEN]")
 
 	fs.StringVar(&c.BindAddr, "bind", env.str("MQTT_BIND", "0.0.0.0"), "gossip bind address [MQTT_BIND]")
 	fs.StringVar(&c.Advertise, "advertise", env.str("MQTT_ADVERTISE", ""), "address announced to other nodes [MQTT_ADVERTISE]")

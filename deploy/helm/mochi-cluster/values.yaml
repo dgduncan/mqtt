@@ -60,13 +60,16 @@ auth:
   # Allow every client without a ledger. For testing only.
   allowAll: false
 
+# Client listeners accept true/false or yes/no independently. For TLS only,
+# set tls.enabled=yes, tls.secretName=<secret> and plainMQTT.enabled=no.
+# Client TLS does not change the peer mTLS requirement for namespaces.
 tls:
-  # Serve mqtt over tls on port 8883 from a kubernetes.io/tls secret, such as one issued by
-  # cert-manager. Renewed certificates are picked up without a restart.
+  # Serve MQTT on 8883 with tls.crt and tls.key from a kubernetes.io/tls Secret.
+  # Renewed certificates are picked up without a restart.
   enabled: false
   secretName: ""
 
-websocket:
+websocket:  # Plain WebSocket on 1882, independent of MQTT TLS.
   enabled: false
 
 # Plain tcp mqtt on 1883. Disable it to accept only tls or websocket clients.
@@ -101,6 +104,16 @@ service:
 
 networkPolicy:
   enabled: true
+  # Sources for all enabled MQTT, TLS and WebSocket ports. Leave null to
+  # accept all sources, or set [] to omit the client ingress rule.
+  # Use Kubernetes NetworkPolicyPeer entries. The literal {{ .Release.Name }}
+  # in a selector resolves to this Helm release.
+  clientFrom: null
+  # clientFrom:
+  #  - podSelector:
+  #      matchLabels:
+  #        app.kubernetes.io/name: ingress
+  #        app.kubernetes.io/instance: "{{ .Release.Name }}"
   # Sources allowed to reach the admin port (metrics, stats and draining). Other nodes and
   # kubelet probes are always allowed. Defaults to pods in the release's namespace.
   adminFrom:
@@ -111,6 +124,9 @@ podDisruptionBudget:
   maxUnavailable: 1
 
 metrics:
+  # Adds a pod-only GET /metrics listener on 9090. Allow the scraper in
+  # a separate NetworkPolicy. The admin port also permits draining.
+  dedicatedListener: false
   podMonitoring:    # GKE managed service for prometheus
     enabled: false
     interval: 30s

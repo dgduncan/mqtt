@@ -1,3 +1,7 @@
+{{- $listeners := include "mochi.listeners" . | fromJson -}}
+{{- if not (kindIs "bool" .Values.metrics.dedicatedListener) -}}
+  {{- fail "metrics.dedicatedListener must be true or false" -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -66,6 +70,10 @@ spec:
         - name: mochi
           image: {{ include "mochi.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- if not $listeners.plainMQTT }}
+          # An empty MQTT_LISTEN falls back to :1883. The flag disables the listener.
+          args: ["-mqtt="]
+          {{- end }}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -113,12 +121,14 @@ spec:
             {{- else }}
             - { name: MQTT_ALLOW_ALL, value: "true" }
             {{- end }}
-            - { name: MQTT_LISTEN, value: {{ ternary ":1883" "" .Values.plainMQTT.enabled | quote }} }
-            {{- if .Values.tls.enabled }}
+            {{- if $listeners.plainMQTT }}
+            - { name: MQTT_LISTEN, value: ":1883" }
+            {{- end }}
+            {{- if $listeners.tls }}
             - { name: MQTT_TLS_CERT_FILE, value: /etc/mochi/tls/tls.crt }
             - { name: MQTT_TLS_KEY_FILE, value: /etc/mochi/tls/tls.key }
             {{- end }}
-            {{- if .Values.websocket.enabled }}
+            {{- if $listeners.websocket }}
             - { name: MQTT_WS_LISTEN, value: ":1882" }
             {{- end }}
             - { name: MQTT_DRAIN_ON_STOP, value: {{ .Values.drain.onStop | quote }} }
@@ -126,17 +136,20 @@ spec:
             - { name: MQTT_DRAIN_TIMEOUT, value: {{ .Values.drain.timeout | quote }} }
             - { name: MQTT_LOG_LEVEL, value: {{ .Values.log.level | quote }} }
             - { name: MQTT_LOG_FORMAT, value: {{ .Values.log.format | quote }} }
+            {{- if .Values.metrics.dedicatedListener }}
+            - { name: MQTT_METRICS_LISTEN, value: ":9090" }
+            {{- end }}
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
           ports:
-            {{- if .Values.plainMQTT.enabled }}
+            {{- if $listeners.plainMQTT }}
             - { name: mqtt, containerPort: 1883 }
             {{- end }}
-            {{- if .Values.tls.enabled }}
+            {{- if $listeners.tls }}
             - { name: mqtt-tls, containerPort: 8883 }
             {{- end }}
-            {{- if .Values.websocket.enabled }}
+            {{- if $listeners.websocket }}
             - { name: mqtt-ws, containerPort: 1882 }
             {{- end }}
             - { name: gossip-tcp, containerPort: 7946, protocol: TCP }
@@ -144,6 +157,9 @@ spec:
             - { name: forward, containerPort: 7947 }
             - { name: raft, containerPort: 7948 }
             - { name: admin, containerPort: 8080 }
+            {{- if .Values.metrics.dedicatedListener }}
+            - { name: metrics, containerPort: 9090 }
+            {{- end }}
           # The admin server starts once the node has joined, which may take up to the join
           # timeout.
           startupProbe:
@@ -174,7 +190,7 @@ spec:
             {{- if include "mochi.useAuthFile" . }}
             - { name: auth, mountPath: /etc/mochi/auth, readOnly: true }
             {{- end }}
-            {{- if .Values.tls.enabled }}
+            {{- if $listeners.tls }}
             - { name: tls, mountPath: /etc/mochi/tls, readOnly: true }
             {{- end }}
       volumes:
@@ -188,9 +204,9 @@ spec:
         - name: auth
           secret: { secretName: {{ include "mochi.authSecret" . }} }
         {{- end }}
-        {{- if .Values.tls.enabled }}
+        {{- if $listeners.tls }}
         - name: tls
-          secret: { secretName: {{ .Values.tls.secretName }} }
+          secret: { secretName: {{ .Values.tls.secretName | quote }} }
         {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector: {{- toYaml . | nindent 8 }}

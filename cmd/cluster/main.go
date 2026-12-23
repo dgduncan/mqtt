@@ -14,6 +14,8 @@
 //	GET  /livez    200 while the process is serving
 //	POST /drain    drain the node (optional ?rate=clients-per-second)
 //
+// MQTT_METRICS_LISTEN optionally serves GET /metrics on a separate listener.
+//
 // On SIGINT or SIGTERM the node is drained before it stops, unless MQTT_DRAIN_ON_STOP=false.
 package main
 
@@ -108,22 +110,53 @@ func run(ctx context.Context, cfg *config) error {
 		return err
 	}
 
-	serveErr := make(chan error, 1)
-	var admin *http.Server
-	if cfg.AdminAddr != "" {
-		admin = &http.Server{Addr: cfg.AdminAddr, Handler: adminHandler(server, node), ReadHeaderTimeout: 10 * time.Second}
-		go func() {
-			if err := admin.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				serveErr <- fmt.Errorf("admin http: %w", err)
+	var httpServers []*http.Server
+	var serving sync.WaitGroup
+	defer func() {
+		sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		for _, srv := range httpServers {
+			if err := srv.Shutdown(sctx); err != nil {
+				_ = srv.Close()
 			}
-		}()
-		logger.Info("admin http listening", "addr", cfg.AdminAddr)
+		}
+		// A second bind can fail before the first Serve registers its listener.
+		serving.Wait()
+		_ = server.Close() // also leaves the cluster
+		logger.Info("stopped")
+	}()
+
+	metrics := http.NewServeMux()
+	metrics.Handle("GET /metrics", node.MetricsHandler())
+	endpoints := []struct {
+		name, addr string
+		handler    http.Handler
+	}{
+		{"admin", cfg.AdminAddr, adminHandler(server, node)},
+		{"metrics", cfg.MetricsAddr, metrics},
+	}
+	serveErr := make(chan error, len(endpoints))
+	for _, ep := range endpoints {
+		if ep.addr == "" {
+			continue
+		}
+		ln, err := net.Listen("tcp", ep.addr)
+		if err != nil {
+			return fmt.Errorf("%s http: %w", ep.name, err)
+		}
+		srv := &http.Server{Handler: ep.handler, ReadHeaderTimeout: 10 * time.Second}
+		httpServers = append(httpServers, srv)
+		serving.Go(func() {
+			if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				serveErr <- fmt.Errorf("%s http: %w", ep.name, err)
+			}
+		})
+		logger.Info(ep.name+" http listening", "addr", ln.Addr().String())
 	}
 
 	select {
 	case <-ctx.Done():
 	case err := <-serveErr:
-		_ = server.Close()
 		return err
 	}
 
@@ -136,13 +169,6 @@ func run(ctx context.Context, cfg *config) error {
 	}
 
 	logger.Warn("stopping")
-	_ = server.Close() // also leaves the cluster
-	if admin != nil {
-		sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = admin.Shutdown(sctx)
-		cancel()
-	}
-	logger.Info("stopped")
 	return nil
 }
 

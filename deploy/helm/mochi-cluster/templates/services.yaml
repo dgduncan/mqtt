@@ -1,3 +1,4 @@
+{{- $listeners := include "mochi.listeners" . | fromJson -}}
 # Nodes find each other through this headless service. It lists nodes which aren't ready
 # yet, as a node can't become ready until it has joined the others.
 apiVersion: v1
@@ -39,12 +40,12 @@ spec:
   {{- end }}
   selector: {{- include "mochi.selectorLabels" . | nindent 4 }}
   ports:
-    {{- if .Values.plainMQTT.enabled }}
+    {{- if $listeners.plainMQTT }}
     - { name: mqtt, port: {{ .Values.service.ports.mqtt }}, targetPort: mqtt }
     {{- end }}
-    {{- if .Values.tls.enabled }}
+    {{- if $listeners.tls }}
     - { name: mqtt-tls, port: {{ .Values.service.ports.tls }}, targetPort: mqtt-tls }
     {{- end }}
-    {{- if .Values.websocket.enabled }}
+    {{- if $listeners.websocket }}
     - { name: mqtt-ws, port: {{ .Values.service.ports.ws }}, targetPort: mqtt-ws }
     {{- end }}

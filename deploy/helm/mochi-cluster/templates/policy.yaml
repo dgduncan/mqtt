@@ -1,3 +1,4 @@
+{{- $listeners := include "mochi.listeners" . | fromJson -}}
 {{- if .Values.podDisruptionBudget.enabled }}
 # Voluntary disruptions (node upgrades, scale downs) take out one node at a time.
 apiVersion: policy/v1
@@ -11,6 +12,7 @@ spec:
     matchLabels: {{- include "mochi.selectorLabels" . | nindent 6 }}
 {{- end }}
 {{- if .Values.networkPolicy.enabled }}
+{{- $clients := include "mochi.clientFrom" . | fromJsonArray }}
 ---
 # Restrict the peer ports to this release. Namespaced clusters also use mutual
 # TLS on these links. The admin port is restricted to adminFrom and members.
@@ -33,16 +35,21 @@ spec:
         - { port: 7947, protocol: TCP }
         - { port: 7948, protocol: TCP }
         - { port: 8080, protocol: TCP }
+    {{- if or (eq .Values.networkPolicy.clientFrom nil) $clients }}
     - ports:
-        {{- if .Values.plainMQTT.enabled }}
+        {{- if $listeners.plainMQTT }}
         - { port: 1883, protocol: TCP }
         {{- end }}
-        {{- if .Values.tls.enabled }}
+        {{- if $listeners.tls }}
         - { port: 8883, protocol: TCP }
         {{- end }}
-        {{- if .Values.websocket.enabled }}
+        {{- if $listeners.websocket }}
         - { port: 1882, protocol: TCP }
         {{- end }}
+      {{- with $clients }}
+      from: {{- toYaml . | nindent 8 }}
+      {{- end }}
+    {{- end }}
     {{- with .Values.networkPolicy.adminFrom }}
     - from: {{- toYaml . | nindent 8 }}
       ports:

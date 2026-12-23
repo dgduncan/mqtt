@@ -35,6 +35,7 @@ func TestParseConfigDefaults(t *testing.T) {
 	require.Equal(t, "mqtt-0", c.NodeName)
 	require.Equal(t, ":1883", c.MQTTAddr)
 	require.Equal(t, ":8080", c.AdminAddr)
+	require.Empty(t, c.MetricsAddr)
 	require.Equal(t, "0.0.0.0", c.BindAddr)
 	require.Equal(t, 7946, c.GossipPort)
 	require.Equal(t, ":7947", c.ForwardAddr)
@@ -71,6 +72,17 @@ func TestParseConfigEnvAndFlags(t *testing.T) {
 	require.Equal(t, 3*time.Second, c.LeaseTimeout)
 	require.Equal(t, slog.LevelDebug, c.LogLevel)
 	require.False(t, c.bootstrap())
+}
+
+func TestMetricsAddress(t *testing.T) {
+	env := envOf(map[string]string{"MQTT_ALLOW_ALL": "true", "MQTT_METRICS_LISTEN": ":9090"})
+	c, err := parseConfig(nil, env)
+	require.NoError(t, err)
+	require.Equal(t, ":9090", c.MetricsAddr)
+	c, err = parseConfig([]string{"-metrics="}, env)
+	require.NoError(t, err)
+	require.Empty(t, c.MetricsAddr)
+	require.Equal(t, ":8080", c.AdminAddr)
 }
 
 func TestParseConfigGossipKeyFile(t *testing.T) {

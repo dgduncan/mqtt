@@ -24,7 +24,7 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 
 {{- define "mochi.selectorLabels" -}}
 app.kubernetes.io/name: {{ include "mochi.name" . }}
-app.kubernetes.io/instance: {{ .Release.Name }}
+app.kubernetes.io/instance: {{ .Release.Name | quote }}
 {{- end }}
 
 {{- define "mochi.peers" -}}
@@ -49,4 +49,31 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 
 {{- define "mochi.useAuthFile" -}}
 {{- if or .Values.auth.existingSecret .Values.auth.ledger }}true{{ end }}
+{{- end }}
+
+{{/* Helm --set passes yes/no as strings. A raw "no" is truthy in a template. */}}
+{{- define "mochi.listeners" -}}
+{{- $enabled := dict -}}
+{{- range $name := list "plainMQTT" "tls" "websocket" -}}
+  {{- $value := (index $.Values $name).enabled | toString | lower -}}
+  {{- if not (eq $value "true" "false" "yes" "no") -}}
+    {{- fail (printf "%s.enabled must be true, false, yes or no" $name) -}}
+  {{- end -}}
+  {{- $_ := set $enabled $name (eq $value "true" "yes") -}}
+{{- end -}}
+{{- toJson $enabled -}}
+{{- end }}
+
+{{/* Resolve only the release name, without evaluating values as templates. */}}
+{{- define "mochi.clientFrom" -}}
+{{- $sources := .Values.networkPolicy.clientFrom -}}
+{{- if and (ne $sources nil) (not (kindIs "slice" $sources)) -}}
+  {{- fail "networkPolicy.clientFrom must be a list of NetworkPolicyPeer entries or null" -}}
+{{- end -}}
+{{- range $peer := $sources -}}
+  {{- if or (not (kindIs "map" $peer)) (not (or (hasKey $peer "podSelector") (hasKey $peer "namespaceSelector") (hasKey $peer "ipBlock"))) -}}
+    {{- fail "Each networkPolicy.clientFrom entry needs a podSelector, namespaceSelector or ipBlock" -}}
+  {{- end -}}
+{{- end -}}
+{{- $sources | toJson | replace "{{ .Release.Name }}" .Release.Name -}}
 {{- end }}

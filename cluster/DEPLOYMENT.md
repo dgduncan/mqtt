@@ -41,7 +41,7 @@ These follow from how the cluster works ([cluster.go](cluster.go), [registry.go]
 | Graceful stop | SIGTERM drains the node (clients reconnect elsewhere and their sessions move) | `terminationGracePeriodSeconds` longer than the drain (the example waits up to 60s) |
 | Health | `/healthz` checks local voter membership, Raft commit catch-up, registry quorum and the admission RPC path, and returns 503 on failure or while draining | **Readiness** probe on `/healthz`, so the load balancer stops sending clients to that node. **Liveness** and startup probes on `/livez` keep registry isolation from causing restarts |
 | Load balancing | Any node accepts any client, and sessions follow the client | Layer 4 TCP load balancer, no session affinity |
-| Metrics | `/metrics` serves Prometheus text | GKE: Managed Service for Prometheus `PodMonitoring`. VKE: kube-prometheus-stack or Grafana Cloud agent |
+| Metrics | `/metrics` serves Prometheus text on the admin port. Set `MQTT_METRICS_LISTEN=:9090` for a second listener serving only `GET /metrics`. | For direct pod scrapes set `metrics.dedicatedListener=true` and allow only the collector to reach TCP 9090 in a separate NetworkPolicy. The built-in monitors still target the admin port. |
 
 Cluster nodes should be in one region. Raft and claims (`ClaimTimeout`, `LeaseTimeout`) are
 tuned for LAN latency. To serve several regions, run a separate cluster in each one, or bridge
@@ -87,6 +87,23 @@ confirmation through Raft without changing ownership; a new leader uses a read-o
 quorum verification. New-version probes therefore work before the leader is upgraded.
 `/stats`'s `InContact` and `mochi_cluster_registry_in_contact` describe Raft lease contact;
 they do not include this active readiness check.
+
+### MQTT client TLS in Helm
+
+Each client listener accepts `yes`/`no` or `true`/`false`. Supply these settings
+alongside the release's authentication values. When TLS is enabled, the
+named Secret must contain `tls.crt` and `tls.key` in the release namespace.
+
+| Client ports | Helm arguments |
+| --- | --- |
+| Plain MQTT on 1883 (default) | `--set tls.enabled=no,plainMQTT.enabled=yes` |
+| MQTT over TLS on 8883 only | `--set tls.enabled=yes,tls.secretName=broker-tls,plainMQTT.enabled=no` |
+| Both MQTT ports | `--set tls.enabled=yes,tls.secretName=broker-tls,plainMQTT.enabled=yes` |
+
+Enabling TLS leaves the plaintext setting unchanged. WebSocket uses a
+separate plaintext listener. Leave `websocket.enabled=false` for TLS-only
+access or terminate WSS at a proxy. Namespaced clusters always require
+`namespaces.peerTLSSecret` for communication between brokers.
 
 ### Local Kindnet network loss
 
