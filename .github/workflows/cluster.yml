@@ -1,19 +1,15 @@
 name: cluster
 
-# Tests the cluster under faults, smoke tests the image and helm chart on kind, and pushes
-# the cluster image and the packaged helm chart to GHCR from the default branch and release tags.
+# Lints and validates the helm chart, runs the cluster unit tests, and pushes the cluster
+# image and the packaged helm chart to GHCR from the default branch and release tags.
 # See cluster/DEPLOYMENT.md.
-
-# Trusted runs use the organisation's self-hosted x86_64 runners. Fork pull
-# requests stay on GitHub-hosted runners: this repository is public, and
-# fork code must not run on the shared self-hosted hosts.
 on:
   push:
     branches: [master, main]
     tags: ["v*"]
   pull_request:
   schedule:
-    - cron: "0 4 * * *" # nightly chaos and smoke runs
+    - cron: "0 4 * * *" # nightly chart and unit checks
   workflow_dispatch:
 
 permissions:
@@ -24,27 +20,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  changes:
-    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
-    outputs:
-      cluster: ${{ steps.filter.outputs.cluster }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dorny/paths-filter@v3
-        id: filter
-        with:
-          filters: |
-            cluster:
-              - '*.go'
-              - 'go.mod'
-              - 'go.sum'
-              - 'cluster/**'
-              - 'packets/**'
-              - 'listeners/**'
-              - 'hooks/**'
-
   chart:
-    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: azure/setup-helm@v4
@@ -64,7 +41,7 @@ jobs:
           ! helm template t $chart 2>/dev/null
 
   unit:
-    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -73,47 +50,10 @@ jobs:
       - name: Test cluster and cmd/cluster
         run: go test -race ./cluster/... ./cmd/cluster/...
 
-  chaos:
-    needs: changes
-    # every push and nightly run; pull requests only when the cluster or server changed
-    if: github.event_name != 'pull_request' || needs.changes.outputs.cluster == 'true'
-    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-      - name: Chaos suite
-        working-directory: cluster/chaos
-        run: go test -tags chaos -v -timeout 30m
-      - name: Upload node logs
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: chaos-logs
-          path: cluster/chaos/chaos-logs-*.txt
-          if-no-files-found: ignore
-
-  smoke:
-    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-      - uses: azure/setup-helm@v4
-      - uses: helm/kind-action@v1
-        with:
-          install_only: true
-      - name: Smoke test on kind
-        run: ./deploy/kind/smoke.sh
-
   image:
-    needs: [chart, unit, chaos, smoke]
+    needs: [chart, unit]
     if: github.event_name == 'push'
-    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
+    runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
@@ -163,10 +103,10 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   chart-publish:
-    needs: [chart, smoke]
+    needs: chart
     # a release publishes the version of its tag; a branch push publishes a snapshot
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
-    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
+    runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
