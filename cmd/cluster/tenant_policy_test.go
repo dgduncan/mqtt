@@ -96,7 +96,7 @@ func TestHelmFreeTier(t *testing.T) {
 	require.NotContains(t, env, "MQTT_ALLOW_ALL")
 	require.Contains(t, env, "MQTT_VALKEY_URL")
 	require.Contains(t, env, "MQTT_GOSSIP_KEY")
-	require.Equal(t, "free-cell-eu-1", env["MQTT_STATE_PREFIX"])
+	require.Equal(t, "free-cell-us-1", env["MQTT_STATE_PREFIX"])
 	env["MQTT_VALKEY_URL"] = "redis://" + miniredis.RunT(t).Addr()
 	env["MQTT_GOSSIP_KEY"] = base64.StdEncoding.EncodeToString(make([]byte, 32))
 	env["MQTT_NODE_NAME"] = "free-mochi-cluster-2"

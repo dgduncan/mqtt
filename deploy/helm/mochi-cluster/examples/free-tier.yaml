@@ -10,7 +10,7 @@ namespaces:
   existingSecret: broker-tenants        # tenants.json with IDs, generations, users and ACLs
   peerTLSSecret: broker-peer-tls        # ca.crt, tls.crt and tls.key for mqtt-peer
   valkeySecret: broker-valkey           # url of durable Valkey for state, usage and cooldowns
-  statePrefix: free-cell-eu-1
+  statePrefix: free-cell-us-1
 persistence:
   enabled: true
   size: 10Gi
