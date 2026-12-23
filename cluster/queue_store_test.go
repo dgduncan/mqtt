@@ -292,10 +292,12 @@ func TestIncrementalQueueRepair(t *testing.T) {
 	v := n.view(alpha)
 	reader, _ := n.connect(t, alpha, "sub")
 	reader.subscribe("jobs", 1)
-	for _, data := range []string{"done", "keep"} {
-		require.NoError(t, v.namespace.Publish("jobs", []byte(data), false, 1))
-	}
+	// net.Pipe is unbuffered: read each publish before sending the next. Otherwise
+	// the server write loop can block writing the first packet while holding the
+	// client lock, and the next Publish blocks in NextPacketID waiting for it.
+	require.NoError(t, v.namespace.Publish("jobs", []byte("done"), false, 1))
 	ack := reader.expect(packets.Publish)
+	require.NoError(t, v.namespace.Publish("jobs", []byte("keep"), false, 1))
 	second := reader.expect(packets.Publish)
 	used := usageOf(t, store, alpha).QueuedBytes
 	require.Positive(t, used)
