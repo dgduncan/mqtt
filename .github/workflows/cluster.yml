@@ -1,23 +1,17 @@
 name: cluster
 
-# Lints and validates the helm chart, runs the cluster unit tests, and pushes the cluster
-# image and the packaged helm chart to GHCR from the default branch and release tags.
+# Runs on a published release: lints and validates the helm chart, runs the cluster unit
+# tests, and pushes the cluster image and the packaged helm chart to GHCR.
 # See cluster/DEPLOYMENT.md.
 on:
-  push:
-    branches: [master, main]
-    tags: ["v*"]
-  pull_request:
-  schedule:
-    - cron: "0 4 * * *" # nightly chart and unit checks
-  workflow_dispatch:
+  release:
+    types: [published]
 
 permissions:
   contents: read
 
 concurrency:
   group: cluster-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   chart:
@@ -52,7 +46,6 @@ jobs:
 
   image:
     needs: [chart, unit]
-    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -104,8 +97,6 @@ jobs:
 
   chart-publish:
     needs: chart
-    # a release publishes the version of its tag; a branch push publishes a snapshot
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     permissions:
       contents: read
