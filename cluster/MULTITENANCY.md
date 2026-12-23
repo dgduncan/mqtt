@@ -172,6 +172,12 @@ semantics. Route convergence takes time and a full queue, a broken link or
 a failover can lose a publication. A PUBACK does not guarantee replication
 to every subscriber or a durable Valkey write.
 
+During takeover, a lost claim reply can be recovered from the local registry.
+If replication is also delayed beyond `ClaimTimeout`, the previous owner may
+drop the session before the claimant sees the committed claim. The claimant
+refuses the connection if it still cannot confirm ownership after the
+[recovery wait](rpc.go).
+
 A member confirming its ownership can recover its persisted sessions.
 After a member leaves both gossip and the voters, the leader waits out the
 lease, checks the previous owner and exact epoch and adopts valid saved

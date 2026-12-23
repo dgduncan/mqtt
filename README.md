@@ -448,7 +448,7 @@ Closing the server leaves the cluster.
 
 Deleted retained messages are remembered for `RetainedTombstoneTTL` (default 24h), so a node which missed a deletion can't restore the message; a node rejoining after longer than that may. Storage hooks only persist retained messages published to their own node; others are recovered from the other nodes when a node rejoins.
 
-The registry is kept in memory by default. A restarted node recovers it from the other nodes, but it is lost if every node restarts at once; set `RaftLogStore`, `RaftStableStore` and `RaftSnapshotStore` (for example with [raft-boltdb](https://github.com/hashicorp/raft-boltdb)) to persist it. Only the first node of a new cluster should start without `Seeds`, as a node without seeds creates a new cluster. Traffic between nodes is not authenticated or encrypted, so keep the gossip, forward and raft ports on a private network.
+The registry defaults to memory. Replacing a majority of voters at once can lose ownership records. Configure `RaftLogStore`, `RaftStableStore` and `RaftSnapshotStore` for persistence. Only the first node of a new cluster should start without `Seeds`, as a node without seeds creates a new cluster. Keep peer ports private and follow the [shared broker guide](cluster/MULTITENANCY.md) for peer encryption and recovery.
 
 #### Operating a cluster
 - **Draining:** `node.Drain(ctx, cluster.DrainOptions{Rate: 100})` prepares a node for maintenance. It refuses new connections (reason code `0x9C`, use another server), hands over registry leadership, and disconnects its clients so they reconnect to other nodes, at `Rate` clients per second. Their wills are not sent, as they haven't failed. Persistent sessions left offline are then moved to other nodes. Stop the server once it returns. The example drains on `SIGTERM`, or on `POST /drain`.
@@ -466,7 +466,17 @@ cd cluster/chaos && go test -tags chaos -v -timeout 30m
 ```
 
 #### Benchmarks
-[examples/benchmark](examples/benchmark) runs standalone or, with `-cluster-name`, as a cluster node, so the two can be compared with the same settings. [examples/benchmark/loadtest](examples/benchmark/loadtest) publishes to one set of brokers and subscribes on another, reporting throughput, latency percentiles and delivery, which measures forwarding between nodes. See [cluster/BENCHMARKS.md](cluster/BENCHMARKS.md) for results.
+Run the [local comparison](examples/benchmark/cluster-bench.sh) from the repository root.
+It uses [loadtest](examples/benchmark/loadtest) to compare standalone, single-node and
+three-node brokers. Set `MQTT_STRESSER` to the path of an installed `mqtt-stresser`
+binary to include its workload.
+
+```sh
+./examples/benchmark/cluster-bench.sh
+go test ./cluster -run '^$' -bench . -benchmem
+```
+
+For cross-tenant delivery and latency under load, see the [tenant tests](hooks/tenant/README.md#tests).
 
 See [examples/cluster/main.go](examples/cluster/main.go) to run a cluster locally, or the [cluster](cluster) package docs for all options.
 
@@ -589,42 +599,6 @@ You can check the broker against the [Paho Interoperability Test](https://github
 
 > Note that there are currently a number of outstanding issues regarding false negatives in the paho suite, and as such, certain compatibility modes are enabled in the `paho/main.go` example.
 
-
-## Performance Benchmarks
-Mochi MQTT performance is comparable with popular brokers such as Mosquitto, EMQX, and others.
-
-Performance benchmarks were tested using [MQTT-Stresser](https://github.com/inovex/mqtt-stresser) on a Apple Macbook Air M2, using `cmd/main.go` default settings. Taking into account bursts of high and low throughput, the median scores are the most useful. Higher is better.
-
-> The values presented in the benchmark are not representative of true messages per second throughput. They rely on an unusual calculation by mqtt-stresser, but are usable as they are consistent across all brokers.
-> Benchmarks are provided as a general performance expectation guideline only. Comparisons are performed using out-of-the-box default configurations.
-
-`mqtt-stresser -broker tcp://localhost:1883 -num-clients=2 -num-messages=10000`
-| Broker            | publish fastest | median | slowest | receive fastest | median | slowest | 
-| --                | --             | --   | --   | --             | --   | --   |
-| Mochi v2.2.10      | 124,772 | 125,456 | 124,614 | 314,461 | 313,186 | 311,910 |
-| [Mosquitto v2.0.15](https://github.com/eclipse/mosquitto) | 155,920 | 155,919 | 155,918 | 185,485 | 185,097 | 184,709 |
-| [EMQX v5.0.11](https://github.com/emqx/emqx)      | 156,945 | 156,257 | 155,568 | 17,918 | 17,783 | 17,649 |
-| [Rumqtt v0.21.0](https://github.com/bytebeamio/rumqtt) | 112,208 | 108,480 | 104,753 | 135,784 | 126,446 | 117,108 |
-
-`mqtt-stresser -broker tcp://localhost:1883 -num-clients=10 -num-messages=10000`
-| Broker            | publish fastest | median | slowest | receive fastest | median | slowest | 
-| --                | --             | --   | --   | --             | --   | --   |
-| Mochi v2.2.10      | 41,825 | 31,663| 23,008 | 144,058 | 65,903 | 37,618 |
-| Mosquitto v2.0.15 | 42,729 | 38,633 | 29,879 | 23,241 | 19,714 | 18,806 |
-| EMQX v5.0.11      | 21,553 | 17,418 | 14,356 | 4,257 | 3,980 | 3,756 |
-| Rumqtt v0.21.0    | 42,213 | 23,153 | 20,814 | 49,465 | 36,626 | 19,283 |
-
-Million Message Challenge (hit the server with 1 million messages immediately):
-
-`mqtt-stresser -broker tcp://localhost:1883 -num-clients=100 -num-messages=10000`
-| Broker            | publish fastest | median | slowest | receive fastest | median | slowest | 
-| --                | --             | --   | --   | --             | --   | --   |
-| Mochi v2.2.10     | 13,532 | 4,425 | 2,344 | 52,120 | 7,274 | 2,701 |
-| Mosquitto v2.0.15 | 3,826 | 3,395 | 3,032 | 1,200 | 1,150 | 1,118 |
-| EMQX v5.0.11      | 4,086 | 2,432 | 2,274 | 434 | 333 | 311 |
-| Rumqtt v0.21.0    | 78,972 | 5,047 | 3,804 | 4,286 | 3,249 | 2,027 |
-
-> Not sure what's going on with EMQX here, perhaps the docker out-of-the-box settings are not optimal, so take it with a pinch of salt as we know for a fact it's a solid piece of software.
 
 ## Contribution Guidelines
 Contributions and feedback are both welcomed and encouraged! [Open an issue](https://github.com/dgduncan/mqtt/issues) to report a bug, ask a question, or make a feature request. If you open a pull request, please try to follow the following guidelines:

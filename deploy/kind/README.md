@@ -3,8 +3,7 @@
 The Docker Desktop lab's Kindnet image
 `docker.io/kindest/kindnetd:v20260528-9350166c` intermittently refused MQTT
 connections during client churn with NetworkPolicy enabled. Increasing only its
-NFQUEUE netlink receive buffer removed the reproduced failures. See the
-[validation report](../../benchmark-results/2026-10-26-reliability-validation/REPORT.md).
+NFQUEUE netlink receive buffer removed the reproduced failures in this lab.
 
 `kindnet-nfqueue-buffer.patch` sets the buffer at startup, checks the effective
 size, and logs it. On this Linux kernel a 4 MiB request produces an 8 MiB effective

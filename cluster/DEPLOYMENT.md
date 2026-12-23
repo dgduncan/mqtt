@@ -37,7 +37,7 @@ These follow from how the cluster works ([cluster.go](cluster.go), [registry.go]
 | Seeds | Joining needs at least one existing node | Headless Service DNS name, `mqtt-peers:7946`. memberlist resolves a hostname to all of its addresses and tries each one |
 | Exactly one bootstrapping node | `Bootstrap` creates a new cluster only when no seed can be reached | Pod `mqtt-0` only; others never bootstrap |
 | An odd number of nodes, 3 or 5, spread across zones | The session registry needs a raft quorum; 3 nodes tolerate 1 failure, 5 tolerate 2 | `replicas: 3`, topology spread across zones, PodDisruptionBudget `maxUnavailable: 1` |
-| Never restart every node at once | The registry is kept in memory by default, so a node recovers it from the others; if all nodes restart together, session ownership is lost | OrderedReady rolling update gated on readiness; PDB |
+| Preserve a voting majority during maintenance | Replacing a majority of in-memory voters can lose session ownership records | Use persistent storage per voter, readiness-gated rolling updates and a PodDisruptionBudget |
 | Graceful stop | SIGTERM drains the node (clients reconnect elsewhere and their sessions move) | `terminationGracePeriodSeconds` longer than the drain (the example waits up to 60s) |
 | Health | `/healthz` checks local voter membership, Raft commit catch-up, registry quorum and the admission RPC path, and returns 503 on failure or while draining | **Readiness** probe on `/healthz`, so the load balancer stops sending clients to that node. **Liveness** and startup probes on `/livez` keep registry isolation from causing restarts |
 | Load balancing | Any node accepts any client, and sessions follow the client | Layer 4 TCP load balancer, no session affinity |
@@ -76,9 +76,9 @@ the leader over the same RPC listener used for admission. Failures and draining 
 Liveness and startup are `/livez`, so registry isolation does not cause restarts. The
 startup probe allows for the join timeout.
 
-The applied-index check uses Raft's public progress counters, not a guarantee that the
-application FSM has finished every queued operation. Stable voter membership, durable
-Raft storage and recovery from stale peer addresses remain separate reliability work.
+The applied-index check uses Raft's public progress counters. The application
+state machine may still have queued operations. See the [recovery
+limits](MULTITENANCY.md#recovery-and-delivery-boundaries) before replacing voters.
 
 The check permits a single bootstrapped voter, allowing OrderedReady startup to create
 the remaining pods. During a rolling upgrade, a new follower sends an impossible
@@ -90,8 +90,7 @@ they do not include this active readiness check.
 
 ### Local Kindnet network loss
 
-For the Docker Desktop lab, see the [Kindnet receive-buffer mitigation](../deploy/kind/README.md)
-and [validation report](../benchmark-results/2026-10-26-reliability-validation/REPORT.md).
+For the Docker Desktop lab, see the [Kindnet receive-buffer mitigation](../deploy/kind/README.md).
 The original restrictive NetworkPolicy remains enabled; the local CNI patch
 addresses reproduced registry refusals under connection churn. It does not change
 subscriber quota handling or Raft persistence.

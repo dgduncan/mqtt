@@ -82,6 +82,16 @@ The harness prints one line per measured batch. Confirm all tests passed.
 If a command stops early, delete the temporary namespace once finished
 inspecting the failure. Logs and compiled tests are in `$scratch`.
 
+## Incremental queue comparison
+
+Use two builds with distributed storage limits, one before the queue change
+and one after. Set `ARM=on` for both and select
+`-test.run '^TestLocalStorageBench$/(^queue$|^queueCap$|^qos1$)'`.
+For the longer neighbor trials, set `samples = 1000` and `burst = 625` in the
+scratch copy of [the neighbor test](local_neighbors_test.go.txt). Call
+`Sync(ctx)` on all healthy and pressure hooks before timing each phase to
+refresh the usage leases.
+
 ## Reading the data
 
 - Group [results.jsonl](results.jsonl) by `test`, `end` and `arm`. The report

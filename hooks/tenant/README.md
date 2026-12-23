@@ -285,4 +285,8 @@ by default. Set `MQTT_TEST_TENANT_VALKEY_ADDR` to a disposable private
 Valkey endpoint such as `127.0.0.1:6379` for the same test against a real
 server. Each run uses an independent prefix. The optional pressure test
 logs per-tenant p99 changes separately from its delivery assertions.
-See the [local results](../../benchmark-results/2026-12-21-tenant-guardrails/REPORT.md).
+Compare nine healthy namespaces with and without a flooding tenth. Check
+each healthy namespace against its own baseline. A passing delivery test
+does not establish that every p99 increase stayed below 10%. Repeat longer
+trials on dedicated nodes, alternating phase order. Validate fixed budgets
+and recovery under sustained load before considering adaptive throttling.
