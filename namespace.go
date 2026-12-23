@@ -9,8 +9,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/dgduncan/mqtt/v3/packets"
-	"github.com/dgduncan/mqtt/v3/system"
+	"github.com/upperz-llc/mqtt/v3/packets"
+	"github.com/upperz-llc/mqtt/v3/system"
 )
 
 var (

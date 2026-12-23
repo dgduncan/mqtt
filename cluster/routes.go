@@ -8,8 +8,8 @@ import (
 	"sort"
 	"sync"
 
-	mqtt "github.com/dgduncan/mqtt/v3"
-	"github.com/dgduncan/mqtt/v3/packets"
+	mqtt "github.com/upperz-llc/mqtt/v3"
+	"github.com/upperz-llc/mqtt/v3/packets"
 )
 
 // localRoutes counts the local subscribers of each filter, so that a node announces a

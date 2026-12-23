@@ -10,9 +10,9 @@ import (
 	"fmt"
 	"time"
 
-	mqtt "github.com/dgduncan/mqtt/v3"
-	"github.com/dgduncan/mqtt/v3/hooks/storage"
-	"github.com/dgduncan/mqtt/v3/packets"
+	mqtt "github.com/upperz-llc/mqtt/v3"
+	"github.com/upperz-llc/mqtt/v3/hooks/storage"
+	"github.com/upperz-llc/mqtt/v3/packets"
 	"github.com/go-redis/redis/v8"
 	"github.com/hashicorp/raft"
 )

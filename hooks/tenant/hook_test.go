@@ -5,14 +5,14 @@ package tenant
 import (
 	"context"
 	"errors"
-	"github.com/dgduncan/mqtt/v3/packets"
+	"github.com/upperz-llc/mqtt/v3/packets"
 	"net"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
-	mqtt "github.com/dgduncan/mqtt/v3"
+	mqtt "github.com/upperz-llc/mqtt/v3"
 	"github.com/go-redis/redis/v8"
 	"github.com/stretchr/testify/require"
 )

@@ -7,8 +7,8 @@ package auth
 import (
 	"bytes"
 
-	"github.com/dgduncan/mqtt/v3"
-	"github.com/dgduncan/mqtt/v3/packets"
+	"github.com/upperz-llc/mqtt/v3"
+	"github.com/upperz-llc/mqtt/v3/packets"
 )
 
 // AllowHook is an authentication hook which allows connection access

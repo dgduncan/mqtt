@@ -15,10 +15,10 @@ import (
 	"path/filepath"
 	"strings"
 
-	mqtt "github.com/dgduncan/mqtt/v3"
-	"github.com/dgduncan/mqtt/v3/cluster"
-	"github.com/dgduncan/mqtt/v3/hooks/tenant"
-	"github.com/dgduncan/mqtt/v3/packets"
+	mqtt "github.com/upperz-llc/mqtt/v3"
+	"github.com/upperz-llc/mqtt/v3/cluster"
+	"github.com/upperz-llc/mqtt/v3/hooks/tenant"
+	"github.com/upperz-llc/mqtt/v3/packets"
 	"github.com/go-redis/redis/v8"
 )
 

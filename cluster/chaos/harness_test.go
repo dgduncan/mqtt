@@ -17,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dgduncan/mqtt/v3/cluster"
+	"github.com/upperz-llc/mqtt/v3/cluster"
 )
 
 const project = "mochi-chaos"

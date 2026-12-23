@@ -13,7 +13,7 @@ whole broker group. Use a prefix unique to that group. Attach the hook
 when registering each namespace, before exposing its credentials.
 
 ```go
-import "github.com/dgduncan/mqtt/v3/hooks/tenant"
+import "github.com/upperz-llc/mqtt/v3/hooks/tenant"
 
 // server has a namespace authenticator and the shared cluster coordinator.
 // ctx has a deadline. db, acl, memberIndex and scope come from the host.

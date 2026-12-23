@@ -5,7 +5,7 @@ package mqtt
 import (
 	"time"
 
-	"github.com/dgduncan/mqtt/v3/packets"
+	"github.com/upperz-llc/mqtt/v3/packets"
 )
 
 // Admission is an optional namespace policy decision. Reason and RetryAfter

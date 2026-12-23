@@ -11,8 +11,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	mqtt "github.com/dgduncan/mqtt/v3"
-	"github.com/dgduncan/mqtt/v3/packets"
+	mqtt "github.com/upperz-llc/mqtt/v3"
+	"github.com/upperz-llc/mqtt/v3/packets"
 )
 
 func TestDrainMovesSessions(t *testing.T) {

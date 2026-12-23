@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
-	mqtt "github.com/dgduncan/mqtt/v3"
-	"github.com/dgduncan/mqtt/v3/hooks/tenant"
+	mqtt "github.com/upperz-llc/mqtt/v3"
+	"github.com/upperz-llc/mqtt/v3/hooks/tenant"
 )
 
 // One policy applies to the whole group. Each namespace gets its own hook,

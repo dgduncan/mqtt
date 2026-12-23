@@ -2,11 +2,11 @@
 
 <p align="center">
     
-![build status](https://github.com/dgduncan/mqtt/actions/workflows/build.yml/badge.svg) 
-[![Coverage Status](https://coveralls.io/repos/github/dgduncan/mqtt/badge.svg?branch=master&v2)](https://coveralls.io/github/dgduncan/mqtt?branch=master)
-[![Go Report Card](https://goreportcard.com/badge/github.com/dgduncan/mqtt)](https://goreportcard.com/report/github.com/dgduncan/mqtt/v3)
-[![Go Reference](https://pkg.go.dev/badge/github.com/dgduncan/mqtt.svg)](https://pkg.go.dev/github.com/dgduncan/mqtt/v3)
-[![contributions welcome](https://img.shields.io/badge/contributions-welcome-brightgreen.svg?style=flat)](https://github.com/dgduncan/mqtt/issues)
+![build status](https://github.com/upperz-llc/mqtt/actions/workflows/build.yml/badge.svg) 
+[![Coverage Status](https://coveralls.io/repos/github/upperz-llc/mqtt/badge.svg?branch=master&v2)](https://coveralls.io/github/upperz-llc/mqtt?branch=master)
+[![Go Report Card](https://goreportcard.com/badge/github.com/upperz-llc/mqtt)](https://goreportcard.com/report/github.com/upperz-llc/mqtt/v3)
+[![Go Reference](https://pkg.go.dev/badge/github.com/upperz-llc/mqtt.svg)](https://pkg.go.dev/github.com/upperz-llc/mqtt/v3)
+[![contributions welcome](https://img.shields.io/badge/contributions-welcome-brightgreen.svg?style=flat)](https://github.com/upperz-llc/mqtt/issues)
 
 </p>
 
@@ -56,7 +56,7 @@ MQTT v3.0.0 と v3.1.1 のサポートはハイブリッド互換性があると
 クリティカルなイシュー出ない限り、新しいリリースがされるのは週末です。
 
 ## Roadmap
-- 新しい特徴やイベントフックのリクエストは [open an issue](https://github.com/dgduncan/mqtt/issues) へ！
+- 新しい特徴やイベントフックのリクエストは [open an issue](https://github.com/upperz-llc/mqtt/issues) へ！
 - クラスターのサポート
 - メトリックスサポートの強化
 - ファイルベースの設定(Dockerイメージのサポート)
@@ -97,9 +97,9 @@ Mochi MQTTをパッケージとしてインポートするにはほんの数行�
 import (
   "log"
 
-  mqtt "github.com/dgduncan/mqtt/v3"
-  "github.com/dgduncan/mqtt/v3/hooks/auth"
-  "github.com/dgduncan/mqtt/v3/listeners"
+  mqtt "github.com/upperz-llc/mqtt/v3"
+  "github.com/upperz-llc/mqtt/v3/hooks/auth"
+  "github.com/upperz-llc/mqtt/v3/listeners"
 )
 
 func main() {
@@ -196,14 +196,14 @@ mqtt.Options、mqtt.Capabilities、mqtt.Compatibilitiesの構造体はオプシ�
 
 | Type           | Import                                                                   | Info                                                                       |
 |----------------|--------------------------------------------------------------------------|----------------------------------------------------------------------------|
-| Access Control | [mochi-mqtt/server/hooks/auth . AllowHook](hooks/auth/allow_all.go)      | すべてのトピックに対しての読み書きをすべてのクライアントに対して許可します。     | 
-| Access Control | [mochi-mqtt/server/hooks/auth . Auth](hooks/auth/auth.go)                | ルールベースのアクセスコントロール台帳です。                                         | 
-| Persistence    | [mochi-mqtt/server/hooks/storage/bolt](hooks/storage/bolt/bolt.go)       |  [BoltDB](https://dbdb.io/db/boltdb) を使った永続ストレージ (非推奨). | 
-| Persistence    | [mochi-mqtt/server/hooks/storage/badger](hooks/storage/badger/badger.go) | [BadgerDB](https://github.com/dgraph-io/badger)を使った永続ストレージ  | 
-| Persistence    | [mochi-mqtt/server/hooks/storage/redis](hooks/storage/redis/redis.go)    | [Redis](https://redis.io)を使った永続ストレージ                   | 
-| Debugging      | [mochi-mqtt/server/hooks/debug](hooks/debug/debug.go)                    | パケットフローを可視化するデバッグ用のフック                       | 
+| Access Control | [upperz-llc/mqtt/v3/hooks/auth . AllowHook](hooks/auth/allow_all.go)      | すべてのトピックに対しての読み書きをすべてのクライアントに対して許可します。     | 
+| Access Control | [upperz-llc/mqtt/v3/hooks/auth . Auth](hooks/auth/auth.go)                | ルールベースのアクセスコントロール台帳です。                                         | 
+| Persistence    | [upperz-llc/mqtt/v3/hooks/storage/bolt](hooks/storage/bolt/bolt.go)       |  [BoltDB](https://dbdb.io/db/boltdb) を使った永続ストレージ (非推奨). | 
+| Persistence    | [upperz-llc/mqtt/v3/hooks/storage/badger](hooks/storage/badger/badger.go) | [BadgerDB](https://github.com/dgraph-io/badger)を使った永続ストレージ  | 
+| Persistence    | [upperz-llc/mqtt/v3/hooks/storage/redis](hooks/storage/redis/redis.go)    | [Redis](https://redis.io)を使った永続ストレージ                   | 
+| Debugging      | [upperz-llc/mqtt/v3/hooks/debug](hooks/debug/debug.go)                    | パケットフローを可視化するデバッグ用のフック                       | 
 
-たくさんの内部関数が開発者に公開されています、なので、上記の例を使って自分でフックを作ることができます。もし作ったら是非[Open an issue](https://github.com/dgduncan/mqtt/issues)に投稿して教えてください！
+たくさんの内部関数が開発者に公開されています、なので、上記の例を使って自分でフックを作ることができます。もし作ったら是非[Open an issue](https://github.com/upperz-llc/mqtt/issues)に投稿して教えてください！
 
 ### アクセスコントロール
 #### Allow Hook
@@ -439,7 +439,7 @@ go run --cover ./...
 テストの実行方法は[ベンチマークの手順](README.md#benchmarks)を参照してください。
 
 ## Contribution Guidelines
-コントリビューションとフィードバックは両方とも歓迎しています![Open an issue](https://github.com/dgduncan/mqtt/issues)でバグを報告したり、質問したり、新機能のリクエストをしてください。もしプルリクエストするならば下記のガイドラインに従うようにしてください。
+コントリビューションとフィードバックは両方とも歓迎しています![Open an issue](https://github.com/upperz-llc/mqtt/issues)でバグを報告したり、質問したり、新機能のリクエストをしてください。もしプルリクエストするならば下記のガイドラインに従うようにしてください。
 - 合理的で可能な限りテストカバレッジを維持してください
 - なぜPRをしたのかとそのPRの内容について明確にしてください。
 - 有意義な貢献をした場合はSPDX FileContributorタグをファイルにつけてください。
@@ -458,6 +458,6 @@ package name
 
 
 ## Stargazers over time 🥰
-[![Stargazers over time](https://starchart.cc/dgduncan/mqtt.svg)](https://starchart.cc/dgduncan/mqtt)
-Mochi MQTTをプロジェクトで使用していますか？ [是非私達に教えてください!](https://github.com/dgduncan/mqtt/issues)
+[![Stargazers over time](https://starchart.cc/upperz-llc/mqtt.svg)](https://starchart.cc/upperz-llc/mqtt)
+Mochi MQTTをプロジェクトで使用していますか？ [是非私達に教えてください!](https://github.com/upperz-llc/mqtt/issues)
 

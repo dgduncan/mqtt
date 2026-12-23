@@ -5,13 +5,13 @@
 package main
 
 import (
-	"github.com/dgduncan/mqtt/v3/config"
+	"github.com/upperz-llc/mqtt/v3/config"
 	"log"
 	"os"
 	"os/signal"
 	"syscall"
 
-	mqtt "github.com/dgduncan/mqtt/v3"
+	mqtt "github.com/upperz-llc/mqtt/v3"
 )
 
 func main() {

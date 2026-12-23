@@ -5,7 +5,7 @@ package mqtt
 import (
 	"errors"
 
-	"github.com/dgduncan/mqtt/v3/packets"
+	"github.com/upperz-llc/mqtt/v3/packets"
 )
 
 var ErrNamespaceStorage = errors.New("namespace storage limits require a shared state store")

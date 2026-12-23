@@ -12,8 +12,8 @@ import (
 
 	"github.com/hashicorp/raft"
 
-	mqtt "github.com/dgduncan/mqtt/v3"
-	"github.com/dgduncan/mqtt/v3/packets"
+	mqtt "github.com/upperz-llc/mqtt/v3"
+	"github.com/upperz-llc/mqtt/v3/packets"
 )
 
 var (

@@ -1,4 +1,4 @@
-module github.com/dgduncan/mqtt/v3
+module github.com/upperz-llc/mqtt/v3
 
 go 1.25.0
 

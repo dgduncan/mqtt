@@ -9,8 +9,8 @@ import (
 	"fmt"
 	"strconv"
 
-	mqtt "github.com/dgduncan/mqtt/v3"
-	"github.com/dgduncan/mqtt/v3/hooks/storage"
+	mqtt "github.com/upperz-llc/mqtt/v3"
+	"github.com/upperz-llc/mqtt/v3/hooks/storage"
 	"github.com/go-redis/redis/v8"
 )
 

@@ -5,7 +5,7 @@ import (
 	"bytes"
 	"testing"
 
-	"github.com/dgduncan/mqtt/v3/packets"
+	"github.com/upperz-llc/mqtt/v3/packets"
 	"github.com/stretchr/testify/require"
 )
 

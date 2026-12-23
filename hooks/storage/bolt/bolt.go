@@ -10,10 +10,10 @@ import (
 	"errors"
 	"time"
 
-	mqtt "github.com/dgduncan/mqtt/v3"
-	"github.com/dgduncan/mqtt/v3/hooks/storage"
-	"github.com/dgduncan/mqtt/v3/packets"
-	"github.com/dgduncan/mqtt/v3/system"
+	mqtt "github.com/upperz-llc/mqtt/v3"
+	"github.com/upperz-llc/mqtt/v3/hooks/storage"
+	"github.com/upperz-llc/mqtt/v3/packets"
+	"github.com/upperz-llc/mqtt/v3/system"
 	"go.etcd.io/bbolt"
 )
 

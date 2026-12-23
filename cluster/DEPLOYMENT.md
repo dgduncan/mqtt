@@ -278,7 +278,7 @@ nightly ──► loadtest benchmark against staging, compared with the last run
 - **Build once.** Build the image only on `main`, push it to GHCR with
   `docker/build-push-action` (amd64 and arm64), and deploy by **digest**, so staging and
   production run identical bits. The `docker` job in `build.yml` publishes the server image to
-  `ghcr.io/dgduncan/mqtt` on version tags.
+  `ghcr.io/upperz-llc/mqtt` on version tags.
 - **Deploy.** `helm upgrade --install --atomic --wait --timeout 15m`. With OrderedReady and the
   readiness probe, Kubernetes restarts one pod at a time, waits for it to rejoin and report
   healthy, and only then moves on. `--atomic` rolls back if any pod doesn't become ready.

@@ -9,7 +9,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/dgduncan/mqtt/v3/mempool"
+	"github.com/upperz-llc/mqtt/v3/mempool"
 )
 
 const (

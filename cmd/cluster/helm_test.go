@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	mqtt "github.com/dgduncan/mqtt/v3"
+	mqtt "github.com/upperz-llc/mqtt/v3"
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
 )

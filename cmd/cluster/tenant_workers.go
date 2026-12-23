@@ -9,8 +9,8 @@ import (
 	"sync"
 	"time"
 
-	mqtt "github.com/dgduncan/mqtt/v3"
-	"github.com/dgduncan/mqtt/v3/hooks/tenant"
+	mqtt "github.com/upperz-llc/mqtt/v3"
+	"github.com/upperz-llc/mqtt/v3/hooks/tenant"
 )
 
 type tenantWorkers struct {

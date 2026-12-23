@@ -9,16 +9,16 @@ import (
 	"log/slog"
 	"os"
 
-	"github.com/dgduncan/mqtt/v3/hooks/auth"
-	"github.com/dgduncan/mqtt/v3/hooks/debug"
-	"github.com/dgduncan/mqtt/v3/hooks/storage/badger"
-	"github.com/dgduncan/mqtt/v3/hooks/storage/bolt"
-	"github.com/dgduncan/mqtt/v3/hooks/storage/pebble"
-	"github.com/dgduncan/mqtt/v3/hooks/storage/redis"
-	"github.com/dgduncan/mqtt/v3/listeners"
+	"github.com/upperz-llc/mqtt/v3/hooks/auth"
+	"github.com/upperz-llc/mqtt/v3/hooks/debug"
+	"github.com/upperz-llc/mqtt/v3/hooks/storage/badger"
+	"github.com/upperz-llc/mqtt/v3/hooks/storage/bolt"
+	"github.com/upperz-llc/mqtt/v3/hooks/storage/pebble"
+	"github.com/upperz-llc/mqtt/v3/hooks/storage/redis"
+	"github.com/upperz-llc/mqtt/v3/listeners"
 	"gopkg.in/yaml.v3"
 
-	mqtt "github.com/dgduncan/mqtt/v3"
+	mqtt "github.com/upperz-llc/mqtt/v3"
 )
 
 // config defines the structure of configuration data to be parsed from a config source.

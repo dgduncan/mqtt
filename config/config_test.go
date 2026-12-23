@@ -11,14 +11,14 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/dgduncan/mqtt/v3/hooks/auth"
-	"github.com/dgduncan/mqtt/v3/hooks/storage/badger"
-	"github.com/dgduncan/mqtt/v3/hooks/storage/bolt"
-	"github.com/dgduncan/mqtt/v3/hooks/storage/pebble"
-	"github.com/dgduncan/mqtt/v3/hooks/storage/redis"
-	"github.com/dgduncan/mqtt/v3/listeners"
+	"github.com/upperz-llc/mqtt/v3/hooks/auth"
+	"github.com/upperz-llc/mqtt/v3/hooks/storage/badger"
+	"github.com/upperz-llc/mqtt/v3/hooks/storage/bolt"
+	"github.com/upperz-llc/mqtt/v3/hooks/storage/pebble"
+	"github.com/upperz-llc/mqtt/v3/hooks/storage/redis"
+	"github.com/upperz-llc/mqtt/v3/listeners"
 
-	mqtt "github.com/dgduncan/mqtt/v3"
+	mqtt "github.com/upperz-llc/mqtt/v3"
 )
 
 var (

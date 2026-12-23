@@ -11,10 +11,10 @@ import (
 	"syscall"
 
 	badgerdb "github.com/dgraph-io/badger/v4"
-	mqtt "github.com/dgduncan/mqtt/v3"
-	"github.com/dgduncan/mqtt/v3/hooks/auth"
-	"github.com/dgduncan/mqtt/v3/hooks/storage/badger"
-	"github.com/dgduncan/mqtt/v3/listeners"
+	mqtt "github.com/upperz-llc/mqtt/v3"
+	"github.com/upperz-llc/mqtt/v3/hooks/auth"
+	"github.com/upperz-llc/mqtt/v3/hooks/storage/badger"
+	"github.com/upperz-llc/mqtt/v3/listeners"
 )
 
 func main() {

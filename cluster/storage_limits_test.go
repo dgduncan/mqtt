@@ -12,9 +12,9 @@ import (
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
-	mqtt "github.com/dgduncan/mqtt/v3"
-	"github.com/dgduncan/mqtt/v3/hooks/tenant"
-	"github.com/dgduncan/mqtt/v3/packets"
+	mqtt "github.com/upperz-llc/mqtt/v3"
+	"github.com/upperz-llc/mqtt/v3/hooks/tenant"
+	"github.com/upperz-llc/mqtt/v3/packets"
 	"github.com/go-redis/redis/v8"
 	"github.com/hashicorp/raft"
 	"github.com/rs/xid"

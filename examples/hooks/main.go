@@ -13,10 +13,10 @@ import (
 	"syscall"
 	"time"
 
-	mqtt "github.com/dgduncan/mqtt/v3"
-	"github.com/dgduncan/mqtt/v3/hooks/auth"
-	"github.com/dgduncan/mqtt/v3/listeners"
-	"github.com/dgduncan/mqtt/v3/packets"
+	mqtt "github.com/upperz-llc/mqtt/v3"
+	"github.com/upperz-llc/mqtt/v3/hooks/auth"
+	"github.com/upperz-llc/mqtt/v3/listeners"
+	"github.com/upperz-llc/mqtt/v3/packets"
 )
 
 func main() {

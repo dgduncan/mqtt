@@ -6,7 +6,7 @@ import (
 	"encoding/binary"
 	"net"
 
-	mqtt "github.com/dgduncan/mqtt/v3"
+	mqtt "github.com/upperz-llc/mqtt/v3"
 )
 
 const (

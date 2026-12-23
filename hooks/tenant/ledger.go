@@ -10,7 +10,7 @@ import (
 	"strconv"
 	"time"
 
-	mqtt "github.com/dgduncan/mqtt/v3"
+	mqtt "github.com/upperz-llc/mqtt/v3"
 	"github.com/go-redis/redis/v8"
 )
 

@@ -5,7 +5,7 @@ package cluster
 import (
 	"sync"
 
-	mqtt "github.com/dgduncan/mqtt/v3"
+	mqtt "github.com/upperz-llc/mqtt/v3"
 )
 
 // tenantQueue preserves order within each scope and drains active scopes

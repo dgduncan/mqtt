@@ -16,10 +16,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dgduncan/mqtt/v3/hooks/storage"
-	"github.com/dgduncan/mqtt/v3/listeners"
-	"github.com/dgduncan/mqtt/v3/packets"
-	"github.com/dgduncan/mqtt/v3/system"
+	"github.com/upperz-llc/mqtt/v3/hooks/storage"
+	"github.com/upperz-llc/mqtt/v3/listeners"
+	"github.com/upperz-llc/mqtt/v3/packets"
+	"github.com/upperz-llc/mqtt/v3/system"
 
 	"github.com/stretchr/testify/require"
 )
@@ -779,7 +779,7 @@ func TestEstablishConnectionInheritExisting(t *testing.T) {
 	require.Empty(t, cl.State.Subscriptions.GetAll())
 }
 
-// See https://github.com/dgduncan/mqtt/issues/173
+// See https://github.com/upperz-llc/mqtt/issues/173
 func TestEstablishConnectionInheritExistingTrueTakeover(t *testing.T) {
 	s := newServer()
 	d := new(DelayHook)
@@ -1092,7 +1092,7 @@ func TestEstablishConnectionMaximumClientsReached(t *testing.T) {
 	_ = r.Close()
 }
 
-// See https://github.com/dgduncan/mqtt/issues/178
+// See https://github.com/upperz-llc/mqtt/issues/178
 func TestServerEstablishConnectionZeroByteUsernameIsValid(t *testing.T) {
 	s := newServer()
 

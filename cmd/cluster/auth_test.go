@@ -15,9 +15,9 @@ import (
 	"testing"
 	"time"
 
-	mqtt "github.com/dgduncan/mqtt/v3"
-	"github.com/dgduncan/mqtt/v3/hooks/auth"
-	"github.com/dgduncan/mqtt/v3/packets"
+	mqtt "github.com/upperz-llc/mqtt/v3"
+	"github.com/upperz-llc/mqtt/v3/hooks/auth"
+	"github.com/upperz-llc/mqtt/v3/packets"
 	"github.com/stretchr/testify/require"
 )
 

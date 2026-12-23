@@ -5,7 +5,7 @@ package tenant
 import (
 	"time"
 
-	mqtt "github.com/dgduncan/mqtt/v3"
+	mqtt "github.com/upperz-llc/mqtt/v3"
 )
 
 var _ mqtt.NamespaceTransportGuard = (*Hook)(nil)
