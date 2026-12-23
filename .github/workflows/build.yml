@@ -1,10 +1,13 @@
 name: build
 
+# Trusted runs use the organisation's self-hosted x86_64 runners. Fork pull
+# requests stay on GitHub-hosted runners: this repository is public, and
+# fork code must not run on the shared self-hosted hosts.
 on: [push, pull_request]
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
     steps:
       - uses: actions/checkout@v4
       - name: Set up Go
@@ -18,7 +21,7 @@ jobs:
 
   coverage:
     name: Test with Coverage
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
     steps:
       - name: Check out code
         uses: actions/checkout@v4
@@ -41,7 +44,7 @@ jobs:
 
   docker:
     if: github.repository == 'dgduncan/mqtt' && startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
     needs: build
     permissions:
       contents: read
