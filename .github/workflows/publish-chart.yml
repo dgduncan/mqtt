@@ -1,0 +1,91 @@
+name: publish-chart
+
+# Runs automatically when a GitHub release is published: validates, packages, and pushes
+# the Helm chart to GHCR. Nothing runs on push or pull request.
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-chart-${{ github.event.release.tag_name }}
+  cancel-in-progress: false
+
+jobs:
+  chart:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Check out the release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name }}
+      - name: Chart version
+        id: meta
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          if [[ "$TAG" == v* && "$TAG" != v ]]; then
+            version="${TAG#v}"
+            echo "app_version=$version" >> "$GITHUB_OUTPUT"
+          else
+            base=$(sed -n 's/^version:[[:space:]]*//p' deploy/helm/mochi-cluster/Chart.yaml | tr -d "\"'")
+            # the "sha" prefix keeps the prerelease identifier non-numeric: a SHA starting with 0
+            # would otherwise be an invalid version segment
+            version="${base}-sha${GITHUB_SHA::7}"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: azure/setup-helm@v4
+      - name: Install kubeconform
+        run: |
+          curl -fsSL https://github.com/yannh/kubeconform/releases/latest/download/kubeconform-linux-amd64.tar.gz | tar xz -C /usr/local/bin kubeconform
+      - name: Lint
+        run: helm lint deploy/helm/mochi-cluster -f deploy/helm/mochi-cluster/ci/kind-values.yaml
+      - name: Validate manifests
+        run: |
+          chart=deploy/helm/mochi-cluster
+          values=$chart/ci/kind-values.yaml
+          helm template t $chart -f $values | kubeconform -strict -summary
+          helm template t $chart -f $chart/examples/free-tier.yaml | kubeconform -strict -summary
+          helm template t $chart -f $values --set tls.enabled=true --set tls.secretName=tls \
+            --set websocket.enabled=true --set plainMQTT.enabled=false | kubeconform -strict -summary
+          # a chart without auth configured must refuse to render
+          ! helm template t $chart 2>/dev/null
+      - name: Package
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          APP_VERSION: ${{ steps.meta.outputs.app_version }}
+        run: |
+          args=(--version "$VERSION" --destination dist)
+          if [[ -n "$APP_VERSION" ]]; then
+            args+=(--app-version "$APP_VERSION")
+          fi
+          helm package deploy/helm/mochi-cluster "${args[@]}"
+      - name: Push to GHCR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          owner=$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
+          repo="oci://ghcr.io/$owner/charts"
+          echo "$GH_TOKEN" | helm registry login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          helm push dist/*.tgz "$repo"
+          echo "HELM_REPO=$repo" >> "$GITHUB_ENV"
+      - name: Summary
+        run: |
+          ref="$HELM_REPO/mochi-cluster:${{ steps.meta.outputs.version }}"
+          {
+            echo "### Helm chart"
+            echo
+            echo "\`$ref\`"
+            echo
+            echo '```sh'
+            echo "helm install mochi-cluster $HELM_REPO/mochi-cluster \\"
+            echo "  --version ${{ steps.meta.outputs.version }} -n mqtt --create-namespace \\"
+            echo "  -f my-values.yaml"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

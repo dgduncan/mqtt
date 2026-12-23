@@ -2,8 +2,6 @@
 
 <p align="center">
     
-![build status](https://github.com/upperz-llc/mqtt/actions/workflows/build.yml/badge.svg) 
-[![Coverage Status](https://coveralls.io/repos/github/upperz-llc/mqtt/badge.svg?branch=master&v2)](https://coveralls.io/github/upperz-llc/mqtt?branch=master)
 [![Go Report Card](https://goreportcard.com/badge/github.com/upperz-llc/mqtt)](https://goreportcard.com/report/github.com/upperz-llc/mqtt/v3)
 [![Go Reference](https://pkg.go.dev/badge/github.com/upperz-llc/mqtt.svg)](https://pkg.go.dev/github.com/upperz-llc/mqtt/v3)
 [![contributions welcome](https://img.shields.io/badge/contributions-welcome-brightgreen.svg?style=flat)](https://github.com/upperz-llc/mqtt/issues)
@@ -460,4 +458,3 @@ package name
 ## Stargazers over time 🥰
 [![Stargazers over time](https://starchart.cc/upperz-llc/mqtt.svg)](https://starchart.cc/upperz-llc/mqtt)
 Mochi MQTTをプロジェクトで使用していますか？ [是非私達に教えてください!](https://github.com/upperz-llc/mqtt/issues)
-

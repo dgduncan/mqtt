@@ -57,7 +57,7 @@ Stage 1 is built:
 | Image | [deploy/docker/Dockerfile.cluster](../deploy/docker/Dockerfile.cluster) | Distroless, non-root, about 21MB, cross-compiled for amd64 and arm64 |
 | Helm chart | [deploy/helm/mochi-cluster](../deploy/helm/mochi-cluster) | StatefulSet, headless peer Service, client Service, PodDisruptionBudget, NetworkPolicy, auth and gossip key Secrets, PodMonitoring/ServiceMonitor. Refuses to render without auth configured |
 | Smoke test | [deploy/kind/smoke.sh](../deploy/kind/smoke.sh) | Installs three nodes on kind, checks membership, sends QoS 1 messages between nodes with an authenticated client, checks a wrong password is refused, then does a rolling restart and checks again |
-| CI | [.github/workflows/cluster.yml](../.github/workflows/cluster.yml) | On published releases: chart lint and schema validation, cluster unit tests, and a multi-arch image pushed to `ghcr.io/<owner>/mochi-cluster`, tagged by version, with its digest in the run summary. The chart is also packaged and pushed to `ghcr.io/<owner>/charts/mochi-cluster` |
+| CI | [.github/workflows/publish-chart.yml](../.github/workflows/publish-chart.yml) | On published releases: lints and validates the chart, then packages and pushes it to `ghcr.io/<owner>/charts/mochi-cluster` |
 
 How nodes find each other: every node is given the headless Service's DNS name as its seed,
 and resolves it itself, leaving out its own address. The library creates a new cluster when
@@ -185,8 +185,7 @@ Still to do:
 ## Installing the published chart
 
 Every published release packages the chart and pushes it to GHCR as an OCI artifact. The
-release's tag supplies its version (`v1.4.2` becomes `1.4.2`, with `appVersion` set to match,
-as the image for that tag is):
+release's tag supplies its version (`v1.4.2` becomes `1.4.2`, with `appVersion` set to match):
 
 ```sh
 helm install mochi-cluster oci://ghcr.io/<owner>/charts/mochi-cluster \
@@ -271,13 +270,14 @@ nightly ──► loadtest benchmark against staging, compared with the last run
         ──► full chaos suite
 ```
 
-- **Tests.** The existing `build.yml` already runs `go vet` and `go test -race ./...`. Add
-  the chaos suite (`cd cluster/chaos && go test -tags chaos -timeout 30m`). GitHub's
+- **Tests.** The existing `publish-chart.yml` only validates and publishes the chart. Add a
+  workflow for `go vet` and `go test -race ./...`, plus the chaos suite
+  (`cd cluster/chaos && go test -tags chaos -timeout 30m`). GitHub's
   `ubuntu-latest` runners have Docker, so it runs as is. Run it on PRs that change `cluster/`,
   and nightly.
 - **Build once.** Build the image only on `main`, push it to GHCR with
   `docker/build-push-action` (amd64 and arm64), and deploy by **digest**, so staging and
-  production run identical bits. The `docker` job in `build.yml` publishes the server image to
+  production run identical bits. The removed `build.yml` used to publish the server image to
   `ghcr.io/upperz-llc/mqtt` on version tags.
 - **Deploy.** `helm upgrade --install --atomic --wait --timeout 15m`. With OrderedReady and the
   readiness probe, Kubernetes restarts one pod at a time, waits for it to rejoin and report
